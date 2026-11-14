@@ -19,6 +19,7 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
 use crate::control as ctl;
 use crate::ffi;
+use crate::stages::{SharedStageSamples, StageSamples};
 
 /// 客户端配置（全字段 fail-closed 校验见 [`ClientConfig::validate`]）。
 #[derive(Debug, Clone)]
@@ -151,6 +152,8 @@ pub struct PipeClient {
     anchor: FrameAnchor,
     /// 最近一次 FORMAT_ANNOUNCE（跨重连保留；供观测层读取）。
     last_format: Option<ctl::FormatAnnounce>,
+    /// 分段计时样本（PERF_PLAN v1.1 §4.4；共享句柄——abort 收回路径样本不丢失）。
+    stage: SharedStageSamples,
 }
 
 impl PipeClient {
@@ -166,12 +169,18 @@ impl PipeClient {
             stats: ClientStats::default(),
             anchor: FrameAnchor::default(),
             last_format: None,
+            stage: StageSamples::shared(),
         })
     }
 
     /// 当前统计快照。
     pub fn stats(&self) -> ClientStats {
         self.stats
+    }
+
+    /// 分段计时样本句柄（段3c/4/6；run 结束后仍可读——abort 路径安全）。
+    pub fn stage_handle(&self) -> SharedStageSamples {
+        std::sync::Arc::clone(&self.stage)
     }
 
     /// 最近一次 FORMAT_ANNOUNCE（尚未收到时为 None）。
@@ -244,6 +253,8 @@ impl PipeClient {
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut hb_counter: u64 = 0;
         let mut header = [0u8; ctl::limit::RECORD_HEADER_LEN];
+        // 分段计时句柄克隆（PERF_PLAN v1.1 §4.4；锁内无 await）
+        let stage = std::sync::Arc::clone(&self.stage);
 
         let deadline_fut = async {
             match deadline {
@@ -255,6 +266,8 @@ impl PipeClient {
 
         loop {
             let read_deadline = Instant::now() + self.cfg.record_read_timeout;
+            // 段3c 起点（头 read_exact 前；心跳/通告迭代不产生样本）
+            let t_read_start = ffi::qpc_now_ns().unwrap_or(0);
             tokio::select! {
                 r = tokio::time::timeout_at(read_deadline.into(), reader.read_exact(&mut header)) => {
                     match r {
@@ -277,6 +290,8 @@ impl PipeClient {
                         Ok(Err(e)) => break Ok(ClientEnd::Disconnected(format!("read body: {e}"))),
                         Ok(Ok(_)) => {}
                     }
+                    // 段3c 终点（体读取完成；仅帧记录落样本）
+                    let t_read_done = ffi::qpc_now_ns().unwrap_or(0);
                     let mut full = Vec::with_capacity(ctl::limit::RECORD_HEADER_LEN + body.len());
                     full.extend_from_slice(&hdr.encode());
                     full.extend_from_slice(&body);
@@ -292,8 +307,20 @@ impl PipeClient {
                                 self.stats.delivered_total += 1;
                                 self.stats.last_generation = fr.envelope.generation;
                                 self.stats.last_seq = fr.envelope.seq;
+                                // 段4 终点（分配+拼接+解码+重放锚推进；仅投递帧落样本，
+                                // 与端到端时延总体一致——重放帧不记录）
+                                let t_decode_done = ffi::qpc_now_ns().unwrap_or(0);
+                                StageSamples::with_lock(&stage, |s| {
+                                    s.record_read_io(t_read_done.saturating_sub(t_read_start));
+                                    s.record_decode(t_decode_done.saturating_sub(t_read_done));
+                                });
                                 let arrival_ns = ffi::qpc_now_ns().unwrap_or(0);
                                 on_frame(&fr.envelope, fr.payload, arrival_ns);
+                                // 段6：到达点 → on_frame 返回（含段5 校验；差值≈净投递成本）
+                                let t_cb_done = ffi::qpc_now_ns().unwrap_or(0);
+                                StageSamples::with_lock(&stage, |s| {
+                                    s.record_callback(t_cb_done.saturating_sub(arrival_ns));
+                                });
                             } else {
                                 self.stats.invalid_total += 1;
                             }

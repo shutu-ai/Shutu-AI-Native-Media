@@ -427,9 +427,15 @@ async fn write_loop(
                 }
             }
             frame = shared.frame_queue.pop() => {
+                // 段3s 服务端写耗时（PERF_PLAN v1.1 §4.4；仅记录）
+                let t_write_start = crate::ffi::qpc_now_ns().unwrap_or(0);
                 if write_bounded(&mut writer, &frame, write_deadline).await.is_err() {
                     return SessionOutcome::IoError("write frame failed".into());
                 }
+                let t_write_done = crate::ffi::qpc_now_ns().unwrap_or(0);
+                shared
+                    .metrics
+                    .record_frame_write(t_write_done.saturating_sub(t_write_start));
                 shared.metrics.record_delivered(1);
             }
             _ = heartbeat.tick() => {

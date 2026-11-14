@@ -138,6 +138,12 @@ pub struct ServerMetrics {
     sessions_total: AtomicU64,
     rejected_total: AtomicU64,
     active_sessions: AtomicU8,
+    /// 段3s 服务端写耗时累计（ns；PERF_PLAN v1.1 §4.4，仅记录）。
+    frame_write_ns_total: AtomicU64,
+    /// 段3s 样本数（= 实际写出帧数）。
+    frame_writes: AtomicU64,
+    /// 段3s 单帧最大写耗时（ns）。
+    frame_write_ns_max: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -150,11 +156,21 @@ impl ServerMetrics {
             sessions_total: self.sessions_total.load(Ordering::Relaxed),
             rejected_total: self.rejected_total.load(Ordering::Relaxed),
             active_sessions: u64::from(self.active_sessions.load(Ordering::Relaxed)),
+            frame_write_ns_total: self.frame_write_ns_total.load(Ordering::Relaxed),
+            frame_writes: self.frame_writes.load(Ordering::Relaxed),
+            frame_write_ns_max: self.frame_write_ns_max.load(Ordering::Relaxed),
         }
     }
 
     pub(crate) fn record_delivered(&self, n: u64) {
         self.delivered_total.fetch_add(n, Ordering::Relaxed);
+    }
+
+    /// 段3s 服务端写耗时样本（ns；会话写任务调用，无锁原子累加）。
+    pub(crate) fn record_frame_write(&self, ns: u64) {
+        self.frame_write_ns_total.fetch_add(ns, Ordering::Relaxed);
+        self.frame_writes.fetch_add(1, Ordering::Relaxed);
+        self.frame_write_ns_max.fetch_max(ns, Ordering::Relaxed);
     }
 
     fn record_dropped(&self, n: u64) {
@@ -182,6 +198,12 @@ pub struct MetricsSnapshot {
     pub sessions_total: u64,
     pub rejected_total: u64,
     pub active_sessions: u64,
+    /// 段3s 服务端写耗时累计（ns；仅记录，TH-14 归因用）。
+    pub frame_write_ns_total: u64,
+    /// 段3s 样本数。
+    pub frame_writes: u64,
+    /// 段3s 单帧最大写耗时（ns）。
+    pub frame_write_ns_max: u64,
 }
 
 /// 帧入队结果。

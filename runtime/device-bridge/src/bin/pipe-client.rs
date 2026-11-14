@@ -19,6 +19,9 @@ use std::sync::{
 use std::time::Duration;
 
 use device_bridge::client::{ClientConfig, ClientEnd, PipeClient};
+use device_bridge::stages::{
+    chronological_quarter_p50_ms, percentile_ms, SharedStageSamples, StageSamples,
+};
 use media_core::prelude::{EnvelopePixelFormat, FrameEnvelope};
 
 fn main() {
@@ -50,6 +53,8 @@ struct Acc {
     window_bytes: u64,
     window_first_arrival_ns: u64,
     window_last_arrival_ns: u64,
+    /// 段5 图案校验样本（ns；PERF_PLAN v1.1 §4.4，仅记录——测试侧成本）。
+    verify_ns: Vec<u64>,
 }
 
 type SharedAcc = Arc<std::sync::Mutex<Acc>>;
@@ -209,17 +214,6 @@ fn geometry_ok(g: &ExpectGeometry, env: &FrameEnvelope) -> bool {
     format_ok && stride_ok && env.width == g.width && env.height == g.height
 }
 
-/// 百分位（ns → ms；取最近序——采样窗口内误差远小于阈值）。
-fn percentile_ms(v: &[u64], p: f64) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    let mut s = v.to_vec();
-    s.sort_unstable();
-    let idx = ((s.len() as f64 * p).floor() as usize).min(s.len() - 1);
-    s[idx] as f64 / 1_000_000.0
-}
-
 async fn receive() -> Result<String, String> {
     let args = parse_args()?;
     let cfg = ClientConfig {
@@ -233,6 +227,8 @@ async fn receive() -> Result<String, String> {
     };
     let mut client = PipeClient::new(cfg)?;
     client.connect().await?;
+    // 分段计时句柄（连接后即刻克隆——abort 收回路径样本不丢失）
+    let stage: SharedStageSamples = client.stage_handle();
 
     let acc: SharedAcc = Arc::new(std::sync::Mutex::new(Acc::default()));
     let target_hit = Arc::new(AtomicBool::new(false));
@@ -265,8 +261,13 @@ async fn receive() -> Result<String, String> {
                 a.delivered += 1;
                 a.bytes += u64::from(envelope.payload_len);
                 // 全载荷逐字节保真（TH-01）：图案 = (seq & 0xFF) 重复
+                // 段5 校验成本计时（PERF_PLAN v1.1 §4.4；仅记录）
                 let expected = (envelope.seq & 0xFF) as u8;
-                if payload.iter().any(|&b| b != expected) {
+                let t_v0 = device_bridge::ffi::qpc_now_ns().unwrap_or(0);
+                let corrupt = payload.iter().any(|&b| b != expected);
+                let t_v1 = device_bridge::ffi::qpc_now_ns().unwrap_or(0);
+                a.verify_ns.push(t_v1.saturating_sub(t_v0));
+                if corrupt {
                     a.corrupt += 1;
                 }
                 // 几何核验（TH-03）
@@ -391,8 +392,18 @@ async fn receive() -> Result<String, String> {
     } else {
         0.0
     };
+    // 分段计时汇总（PERF_PLAN v1.1 §4.4；样本仅对投递帧记录）
+    let (read_p, decode_p, cb_p, stage_n) = StageSamples::with_lock(&stage, |s| {
+        (
+            s.read_io_percentiles_ms(),
+            s.decode_percentiles_ms(),
+            s.callback_percentiles_ms(),
+            s.sample_count(),
+        )
+    });
+    let quarters = chronological_quarter_p50_ms(&a.latencies_ns);
     Ok(format!(
-        "{{\"received_total\":{},\"bytes_total\":{},\"invalid_total\":{},\"corrupt_total\":{},\"geo_invalid\":{},\"pts_regress\":{},\"end_reason\":\"{}\",\"latency_ms_p50\":{:.3},\"latency_ms_p95\":{:.3},\"latency_ms_p99\":{:.3},\"window_frames\":{},\"window_ms\":{:.1},\"throughput_mb_s\":{:.2},\"consumer_fps\":{:.2},\"cpu_user_ms\":{:.1},\"cpu_kernel_ms\":{:.1},\"peak_working_set_mb\":{:.1},\"peak_private_mb\":{:.1}}}",
+        "{{\"received_total\":{},\"bytes_total\":{},\"invalid_total\":{},\"corrupt_total\":{},\"geo_invalid\":{},\"pts_regress\":{},\"end_reason\":\"{}\",\"latency_ms_p50\":{:.3},\"latency_ms_p95\":{:.3},\"latency_ms_p99\":{:.3},\"latency_ms_p50_q1\":{:.3},\"latency_ms_p50_q4\":{:.3},\"window_frames\":{},\"window_ms\":{:.1},\"throughput_mb_s\":{:.2},\"consumer_fps\":{:.2},\"cpu_user_ms\":{:.1},\"cpu_kernel_ms\":{:.1},\"peak_working_set_mb\":{:.1},\"peak_private_mb\":{:.1},\"stage_samples\":{},\"stage_read_ms_p50\":{:.3},\"stage_read_ms_p95\":{:.3},\"stage_read_ms_p99\":{:.3},\"stage_decode_ms_p50\":{:.3},\"stage_decode_ms_p95\":{:.3},\"stage_decode_ms_p99\":{:.3},\"stage_cb_ms_p50\":{:.3},\"stage_cb_ms_p95\":{:.3},\"stage_cb_ms_p99\":{:.3},\"verify_ms_p50\":{:.3},\"verify_ms_p95\":{:.3}}}",
         a.delivered,
         a.bytes,
         invalid_snapshot,
@@ -403,6 +414,8 @@ async fn receive() -> Result<String, String> {
         percentile_ms(&a.latencies_ns, 0.50),
         percentile_ms(&a.latencies_ns, 0.95),
         percentile_ms(&a.latencies_ns, 0.99),
+        quarters[0],
+        quarters[3],
         a.window_frames,
         window_ms,
         throughput_mb_s,
@@ -411,6 +424,18 @@ async fn receive() -> Result<String, String> {
         cpu_kernel_ms,
         mb(mem.peak_working_set),
         mb(mem.peak_private_bytes),
+        stage_n,
+        read_p.0,
+        read_p.1,
+        read_p.2,
+        decode_p.0,
+        decode_p.1,
+        decode_p.2,
+        cb_p.0,
+        cb_p.1,
+        cb_p.2,
+        percentile_ms(&a.verify_ns, 0.50),
+        percentile_ms(&a.verify_ns, 0.95),
     ))
 }
 

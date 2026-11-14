@@ -206,13 +206,23 @@ async fn serve(args: Args) -> Result<String, String> {
     let tick = Duration::from_millis(u64::from((1000 / args.fps.max(1)).max(1)));
     let mut ticker = tokio::time::interval(tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 分段计时样本（PERF_PLAN v1.1 §4.4）：段1 生成+填充 / 段2 编码+入队
+    let mut gen_ns: Vec<u64> = Vec::with_capacity(args.frames as usize);
+    let mut push_ns: Vec<u64> = Vec::with_capacity(args.frames as usize);
     for seq in 1..=args.frames {
         ticker.tick().await;
         let pts = ffi::qpc_now_ns().map_err(|e| format!("QPC: {e}"))?;
+        let t_gen_start = ffi::qpc_now_ns().map_err(|e| format!("QPC: {e}"))?;
+        let env = envelope_of(&args, seq, gen, pts, payload_len);
         payload.fill((seq & 0xFF) as u8);
+        let t_gen_done = ffi::qpc_now_ns().map_err(|e| format!("QPC: {e}"))?;
+        gen_ns.push(t_gen_done - t_gen_start);
+        let t_push_start = ffi::qpc_now_ns().map_err(|e| format!("QPC: {e}"))?;
         handle
-            .push_frame(&envelope_of(&args, seq, gen, pts, payload_len), &payload)
+            .push_frame(&env, &payload)
             .map_err(|e| format!("push {seq}: {e:?}"))?;
+        let t_push_done = ffi::qpc_now_ns().map_err(|e| format!("QPC: {e}"))?;
+        push_ns.push(t_push_done - t_push_start);
     }
     // 排空队列再 SHUTDOWN（有界 2s）——测量语义要求全部帧送达；
     // 传输层语义保留「SHUTDOWN 即停」（biased select 下尾帧可滞留，属设计行为）
@@ -242,14 +252,27 @@ async fn serve(args: Args) -> Result<String, String> {
         (cpu_end.kernel_100ns.saturating_sub(cpu_start.kernel_100ns)) as f64 / 10_000.0;
     let mem = ffi::current_process_memory().map_err(|e| format!("memory: {e}"))?;
     let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    // 分段计时汇总（PERF_PLAN v1.1 §4.4；段3s 为原子累计的均值/最大）
+    let frame_write_ms_mean = if m.frame_writes > 0 {
+        m.frame_write_ns_total as f64 / m.frame_writes as f64 / 1_000_000.0
+    } else {
+        0.0
+    };
     Ok(format!(
-        "{{\"delivered_total\":{},\"dropped_total\":{},\"sessions_total\":{},\"rejected_total\":{},\"active_sessions\":{},\"generation\":{},\"cpu_user_ms\":{cpu_user_ms:.1},\"cpu_kernel_ms\":{cpu_kernel_ms:.1},\"peak_working_set_mb\":{:.1},\"peak_private_mb\":{:.1}}}",
+        "{{\"delivered_total\":{},\"dropped_total\":{},\"sessions_total\":{},\"rejected_total\":{},\"active_sessions\":{},\"generation\":{},\"gen_fill_ms_p50\":{:.4},\"gen_fill_ms_p95\":{:.4},\"push_ms_p50\":{:.4},\"push_ms_p95\":{:.4},\"frame_writes\":{},\"frame_write_ms_mean\":{:.4},\"frame_write_ms_max\":{:.4},\"cpu_user_ms\":{cpu_user_ms:.1},\"cpu_kernel_ms\":{cpu_kernel_ms:.1},\"peak_working_set_mb\":{:.1},\"peak_private_mb\":{:.1}}}",
         m.delivered_total,
         m.dropped_total,
         m.sessions_total,
         m.rejected_total,
         m.active_sessions,
         args.generation,
+        device_bridge::stages::percentile_ms(&gen_ns, 0.50),
+        device_bridge::stages::percentile_ms(&gen_ns, 0.95),
+        device_bridge::stages::percentile_ms(&push_ns, 0.50),
+        device_bridge::stages::percentile_ms(&push_ns, 0.95),
+        m.frame_writes,
+        frame_write_ms_mean,
+        m.frame_write_ns_max as f64 / 1_000_000.0,
         mb(mem.peak_working_set),
         mb(mem.peak_private_bytes),
     ))
