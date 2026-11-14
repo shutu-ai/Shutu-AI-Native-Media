@@ -13,6 +13,7 @@
 // crate 由 Cargo.toml lints 覆盖改为 deny+定向 allow；见模块头注释与 run decision.md）。
 #![deny(unsafe_code)]
 
+pub mod client;
 pub mod control;
 pub mod ffi;
 pub mod framebuffer;

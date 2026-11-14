@@ -1,0 +1,247 @@
+//! pipe-server — 独立进程 Named Pipe 服务端（M1-T4 §3「真实双进程」入口）。
+//!
+//! 用法：
+//! ```text
+//! pipe-server --name <\\.\pipe\x> [--frames N] [--size B] [--fps 30]
+//!             [--format nv12|bgra] [--width W] [--height H] [--sddl <SDDL>]
+//! ```
+//! 推送 `--frames` 帧后优雅 SHUTDOWN；stdout 输出单行 JSON 指标；退出码 0=成功。
+//! payload 图案 = `(seq & 0xFF)` 重复（客户端据此校验传输保真）；
+//! `pts_ns` = 推送时刻 QPC（跨进程时延基准，与客户端同钟）。
+
+use std::time::Duration;
+
+use device_bridge::control as ctl;
+use device_bridge::ffi;
+use device_bridge::server::{spawn_server, ServerConfig};
+use media_core::prelude::{EnvelopePixelFormat, FrameEnvelope, PlaneLayout};
+
+fn main() {
+    match run() {
+        Ok(json) => {
+            println!("{json}");
+        }
+        Err(e) => {
+            eprintln!("pipe-server: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+struct Args {
+    name: String,
+    frames: u64,
+    size: Option<u32>,
+    fps: u32,
+    nv12: bool,
+    width: u16,
+    height: u16,
+    sddl: Option<String>,
+}
+
+/// 手工参数解析（无 clap——依赖最小化，SBOM 封版前不新增）。
+///
+/// # Errors
+/// 未知参数 / 缺值 / 数值非法。
+fn parse_args() -> Result<Args, String> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut name: Option<String> = None;
+    let mut frames = 30u64;
+    let mut size: Option<u32> = None;
+    let mut fps = 30u32;
+    let mut nv12 = false;
+    let mut width = 4u16;
+    let mut height = 4u16;
+    let mut sddl: Option<String> = None;
+    let mut i = 0;
+    // 取 argv[i+1] 并推进（i 以参数传入，避免闭包长期借用）
+    let val = |argv: &[String], i: &mut usize| -> Result<String, String> {
+        *i += 1;
+        argv.get(*i)
+            .cloned()
+            .ok_or_else(|| "缺少参数值".to_string())
+    };
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--name" => name = Some(val(&argv, &mut i)?),
+            "--frames" => frames = val(&argv, &mut i)?.parse().map_err(|_| "--frames 非法")?,
+            "--size" => size = Some(val(&argv, &mut i)?.parse().map_err(|_| "--size 非法")?),
+            "--fps" => fps = val(&argv, &mut i)?.parse().map_err(|_| "--fps 非法")?,
+            "--format" => {
+                nv12 = match val(&argv, &mut i)?.as_str() {
+                    "nv12" => true,
+                    "bgra" => false,
+                    other => return Err(format!("--format 不支持 {other}（nv12|bgra）")),
+                };
+            }
+            "--width" => width = val(&argv, &mut i)?.parse().map_err(|_| "--width 非法")?,
+            "--height" => height = val(&argv, &mut i)?.parse().map_err(|_| "--height 非法")?,
+            "--sddl" => sddl = Some(val(&argv, &mut i)?),
+            other => return Err(format!("未知参数 {other}")),
+        }
+        i += 1;
+    }
+    Ok(Args {
+        name: name.ok_or_else(|| "缺少 --name".to_string())?,
+        frames,
+        size,
+        fps,
+        nv12,
+        width,
+        height,
+        sddl,
+    })
+}
+
+/// 几何必需字节数（payload 下限；decode 校验 required ≤ payload_len）。
+fn required_bytes(args: &Args) -> u32 {
+    let w = u32::from(args.width);
+    let h = u32::from(args.height);
+    if args.nv12 {
+        w * h * 3 / 2
+    } else {
+        w * h * 4
+    }
+}
+
+fn envelope_of(args: &Args, seq: u64, gen: u64, pts_ns: u64, payload_len: u32) -> FrameEnvelope {
+    let w = u32::from(args.width);
+    let h = u32::from(args.height);
+    let (format, planes) = if args.nv12 {
+        (
+            EnvelopePixelFormat::Nv12,
+            [
+                PlaneLayout {
+                    stride: w,
+                    offset: 0,
+                },
+                PlaneLayout {
+                    stride: w,
+                    offset: w * h,
+                },
+                PlaneLayout::ZERO,
+                PlaneLayout::ZERO,
+            ],
+        )
+    } else {
+        (
+            EnvelopePixelFormat::Bgra,
+            [
+                PlaneLayout {
+                    stride: w * 4,
+                    offset: 0,
+                },
+                PlaneLayout::ZERO,
+                PlaneLayout::ZERO,
+                PlaneLayout::ZERO,
+            ],
+        )
+    };
+    FrameEnvelope {
+        seq,
+        generation: gen,
+        pts_ns,
+        duration_ns: 33_333_333,
+        graph_version: 1,
+        format,
+        width: args.width,
+        height: args.height,
+        planes,
+        payload_len,
+    }
+}
+
+async fn serve(args: Args) -> Result<String, String> {
+    let sddl = match args.sddl.clone() {
+        Some(s) => Some(s),
+        None => {
+            // 缺省 DACL：本进程用户 GRGW（跨进程冒烟与 T8 基线场景）
+            let sid = ffi::process_sid_string(std::process::id())
+                .map_err(|e| format!("SID 查询失败: {e}"))?;
+            Some(format!("D:P(A;;GRGW;;;{sid})"))
+        }
+    };
+    let cfg = ServerConfig {
+        sddl,
+        ..ServerConfig::with_defaults(&args.name)
+    };
+    let (handle, join) = spawn_server(cfg)?;
+
+    handle.set_format(ctl::FormatAnnounce {
+        format: if args.nv12 {
+            EnvelopePixelFormat::Nv12
+        } else {
+            EnvelopePixelFormat::Bgra
+        },
+        width: args.width,
+        height: args.height,
+        fps_milli: args.fps * 1000,
+        graph_version: 1,
+        max_frame_bytes: ctl::limit::MAX_FRAME_PAYLOAD,
+    });
+
+    let payload_len = args.size.unwrap_or_else(|| required_bytes(&args));
+    let mut payload = vec![0u8; payload_len as usize];
+    let gen = 1u64;
+
+    // 等待会话建立（有界 10s）——无消费者时推帧会被 DropOldest 丢弃（设计行为，
+    // 但生产/测量语义都要求「会话后推帧」）
+    let session_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while handle.metrics().active_sessions == 0 {
+        if tokio::time::Instant::now() >= session_deadline {
+            return Err("等待会话超时（10s）".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let tick = Duration::from_millis(u64::from((1000 / args.fps.max(1)).max(1)));
+    let mut ticker = tokio::time::interval(tick);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    for seq in 1..=args.frames {
+        ticker.tick().await;
+        let pts = ffi::qpc_now_ns().map_err(|e| format!("QPC: {e}"))?;
+        payload.fill((seq & 0xFF) as u8);
+        handle
+            .push_frame(&envelope_of(&args, seq, gen, pts, payload_len), &payload)
+            .map_err(|e| format!("push {seq}: {e:?}"))?;
+    }
+    // 排空队列再 SHUTDOWN（有界 2s）——测量语义要求全部帧送达；
+    // 传输层语义保留「SHUTDOWN 即停」（biased select 下尾帧可滞留，属设计行为）
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while handle.metrics().delivered_total < args.frames {
+        if tokio::time::Instant::now() >= drain_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    handle.shutdown(ctl::ShutdownReason::Normal).await;
+    let _ = join.await.map_err(|e| format!("accept join: {e}"))?;
+    // 等会话任务处理完 EOF（有界 2s）——metrics 快照须反映「会话已关」终态
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while handle.metrics().active_sessions != 0 {
+        if tokio::time::Instant::now() >= close_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let m = handle.metrics();
+    Ok(format!(
+        "{{\"delivered_total\":{},\"dropped_total\":{},\"sessions_total\":{},\"rejected_total\":{},\"active_sessions\":{}}}",
+        m.delivered_total, m.dropped_total, m.sessions_total, m.rejected_total, m.active_sessions
+    ))
+}
+
+fn run() -> Result<String, String> {
+    let args = parse_args()?;
+    if args.fps == 0 {
+        return Err("--fps 必须为正".to_string());
+    }
+    if args.width == 0 || args.height == 0 {
+        return Err("--width/--height 必须为正".to_string());
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?
+        .block_on(serve(args))
+}

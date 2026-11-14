@@ -29,6 +29,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
 };
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
 };
@@ -243,6 +244,30 @@ pub fn process_image_path(pid: u32) -> Result<String, FfiError> {
     Ok(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
+/// 当前 QPC 时间换算为纳秒（Windows 全机单调时钟，跨进程可比——
+/// M1-T4 §2 设计问题 2 的「跨进程时间测量方法」答案：服务端以 QPC 写
+/// `pts_ns`，客户端以 QPC 读到达时刻，二者直接相减得端到端时延）。
+///
+/// # Errors
+/// QueryPerformanceCounter / QueryPerformanceFrequency 失败。
+pub fn qpc_now_ns() -> Result<u64, FfiError> {
+    let mut freq: i64 = 0;
+    let mut now: i64 = 0;
+    // SAFETY: 两个 i64 输出槽均为栈上合法。
+    if unsafe { QueryPerformanceFrequency(&mut freq) } == 0 {
+        return Err(last_error("QueryPerformanceFrequency"));
+    }
+    // SAFETY: 同上。
+    if unsafe { QueryPerformanceCounter(&mut now) } == 0 {
+        return Err(last_error("QueryPerformanceCounter"));
+    }
+    debug_assert!(freq > 0);
+    Ok(u128::from(now as u64)
+        .wrapping_mul(1_000_000_000)
+        .checked_div(u128::from(freq as u64))
+        .unwrap_or(0) as u64)
+}
+
 /// 进程主令牌的 User SID 字符串（如 `S-1-5-19`）。
 ///
 /// 跨会话查询按 M0-T4 V3 预期失败（gle 非零）——调用方应将其视为「不可验证」
@@ -393,7 +418,7 @@ mod tests {
 
     use super::{
         create_named_pipe_w, current_process_cpu_times, current_process_handle_count,
-        current_process_memory, pipe_peer_pid, process_image_path, process_sid_string,
+        current_process_memory, pipe_peer_pid, process_image_path, process_sid_string, qpc_now_ns,
         random_bytes, FIRST_PIPE_INSTANCE,
     };
 
@@ -539,6 +564,15 @@ mod tests {
         let handles =
             current_process_handle_count().unwrap_or_else(|e| panic!("handle_count failed: {e}"));
         assert!(handles > 10 && handles < 100_000, "句柄数异常: {handles}");
+    }
+
+    /// QPC 纳秒时钟：正值 + 单调（跨进程时延测量的基准，P1-3）。
+    #[test]
+    fn qpc_now_ns_is_positive_and_monotonic() {
+        let a = qpc_now_ns().unwrap_or_else(|e| panic!("qpc failed: {e}"));
+        assert!(a > 0, "QPC 必须为正: {a}");
+        let b = qpc_now_ns().unwrap_or_else(|e| panic!("qpc failed: {e}"));
+        assert!(b >= a, "QPC 必须单调: {a} -> {b}");
     }
 
     /// 隔离对照：**纯同步**（无 tokio/IOCP）命名管道回显——定位问题层次。
