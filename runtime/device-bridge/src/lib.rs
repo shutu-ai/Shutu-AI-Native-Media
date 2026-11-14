@@ -9,7 +9,12 @@
 //!    传输无关**的有界帧缓冲抽象——它不是跨进程验证的替代品。
 //! 3. 不复制 M0-T4 PoC 的异步取消实现（P1-2 风险登记在案）。
 
+// M1-T4：unsafe 全库收敛——除 ffi 模块外一律禁止（workspace 层 forbid 在本
+// crate 由 Cargo.toml lints 覆盖改为 deny+定向 allow；见模块头注释与 run decision.md）。
+#![deny(unsafe_code)]
+
 pub mod control;
+pub mod ffi;
 pub mod framebuffer;
 
 /// M1-T3 有界帧缓冲的公开再导出（传输无关；跨进程承载见 M1-T4/T5）。
