@@ -13,7 +13,7 @@
 | M1-T1 | Rust workspace 三 crate 骨架 + CI + threat-model 初版 + SBOM 机制 | G0=GO | — | 已完成（run G1-20261113-230809-9e2c） |
 | M1-T2 | `testsrc → processing → appsink` 基础视频图 | M1-T1 | — | 已完成（run G1-20261114-085728-657b） |
 | M1-T3 | 传输无关 FrameEnvelope、帧缓冲抽象与契约测试（2026-11-14 重定义，ADR-012 方案 B） | M1-T1 | — | 已完成（run G1-20261114-104836-24c7） |
-| M1-T4 | Named Pipe 控制通道 + 候选帧承载实测（版本化、ACL、身份校验；P1-1/P1-2/P1-3） | M1-T1, M1-T3 | — | 未开始 |
+| M1-T4 | Named Pipe 控制通道 + 候选帧承载实测（版本化、ACL、身份校验；P1-1/P1-2/P1-3） | M1-T1, M1-T3 | — | 已完成（run G1-20261114-152216-c04d；P1-3 判定 NO_GO ⇒ ADR-013 Proposed 待用户确认，M1-T5 数据路径集成暂停） |
 | M1-T5 | VirtualCamera MediaSource 接入已验证的 Device Bridge 帧承载通道 | M0-T4, M1-T3, M1-T4 | — | 未开始 |
 | M1-T6 | 端到端验证 + 多消费者/用户切换/重复安装卸载 | M1-T2, M1-T3, M1-T4, M1-T5 | — | 未开始 |
 | M1-T7 | 物理摄像头输入接入（权限、防争抢） | M1-T6 | — | 未开始 |
@@ -198,7 +198,7 @@ M1-T1、M1-T3（FrameEnvelope 契约；M0-T4 的 PoC 结论作为输入）。
 **10. 应保留的测试证据**
 `test-results.json`、`security-checklist.md`（ACL/身份校验检查单）、`contracts/ipc/control-v0.1`、`perf.json`（四组合矩阵）、P1-3 判定报告（decision.md）。
 
-**11. 状态**：未开始（2026-11-14 增补：FrameEnvelope 共同契约 + 候选帧承载实测（P1-3）；依赖新增 M1-T3）
+**11. 状态**：**已完成（2026-11-14，run `G1-20261114-152216-c04d`）**——控制通道 + 帧承载实测全交付（commits b1af308..52e1fc5）；P1-1 传输侧完成（跨身份/跨用户 NOT_RUN 登记 → M1-T6）、P1-2 CLOSED、**P1-3 判定 `PIPE_CARRIER=NO_GO`**（TH-08 于 C2/C3/C4 两轮稳定不达标，artifacts/m1/m1-t4-perf/perf.json）⇒ 依 ADR-012 D2 未达标分支提交 **ADR-013（Proposed）**；M1-T5 数据路径集成暂停待用户决策（任务文档 §7：未经新决策不得实施 Global Section/Ring/Broker）。最初状态行（2026-11-14 增补）：FrameEnvelope 共同契约 + 候选帧承载实测（P1-3）；依赖新增 M1-T3
 
 ---
 

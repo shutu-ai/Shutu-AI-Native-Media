@@ -22,7 +22,12 @@
 - **事实**：唯一 OS 级身份边界 = 管道 DACL 显式授 S-1-5-19（M0-T4 T5/T6：不授即拒 gle=5，fail-closed）；跨会话进程级 token 校验不可行（T5）。
 - 威胁：①非授权进程伪装 Frame Server 连接管道（Spoofing）；②管道消息注入/重放（Tampering）；③服务端阻塞/资源耗尽（DoS，禁 Frame Server COM 回调阻塞——基线 §5.1）；④消息内容越权（Elevation）。
 - 缓解（现状/计划）：DACL 保护描述符 D:P 禁 Everyone/NULL SID（ADR-012 S2）；应用层握手（版本+challenge）与消息长度/超时上限（ADR-012 S3，M1-T4 实现验收）；fail-closed 断连（S4）；日志只记 PID/结果/错误码（S7）。
-- **状态：设计定案、实现未开始（M1-T4/T5 = P1-1/P1-2 责任）**。per-service SID（NT SERVICE\FrameServer）收紧候选待实测（ADR-012 U1）。
+- **状态：M1-T4 实现并实测（2026-11-14，run `G1-20261114-152216-c04d`）**。协议威胁建模见下；残余 NOT_RUN：per-service SID/LocalService 跨身份真机 DACL 效果（复评触发：管理员环境或 M1-T6）、跨 Windows 用户负向（用户指令延后 M1-T6）。
+- **B1 协议威胁建模（M1-T4 产出，对照 contracts/ipc/control-v0.1.md）**：
+  - 消息格式：8B 记录头（BODY_LEN 限长 + KIND 注册表 + HEADER_VERSION 恒 1）——未知 kind / 坏版本 / 超限长度全部 fail-closed 断连（`tests/security/tests/fail_closed.rs` 8 项模糊/违约用例钉死）。
+  - 重放窗口：帧层 seq/generation 锚（同代严格递增、代际前进重置、旧代全拒——perf 场景 S-RECONNECT 实证 100% 拒绝）；控制层无重放窗口=可接受（HEARTBEAT 计数器仅活性观测，FORMAT/HEALTH/SHUTDOWN 幂等语义，重放不扩大权限）。
+  - 握手段差：HELLO(协议版本+PID+session) → HELLO_ACK(challenge 32B 随机 + 服务端 PID) → CONFIRM(challenge 回显逐字节比对)——**challenge 回显 ≠ 身份凭据**（任意客户端可原样回显）；其作用=活性与协议一致性校验；信任边界由 OS DACL 承担（任务文档 §4-7 诚实性声明；安全保证=「OS 已认证对端」而非「握手认证对端」）。服务端→客户端方向：客户端核验服务端 PID 所属映像名（`GetNamedPipeServerProcessId` + `QueryFullProcessImageNameW`，impostor 测试实证拒绝冒名）。
+  - 会话绑定：session_id + 服务端单实例（FIRST_PIPE_INSTANCE 防抢占，矩阵实证）+ 连接级 DACL（本用户 GRGW）。
 
 ### B2：Runtime ↔ 虚拟摄像头设备（进程隔离，ADR-006）
 
@@ -63,7 +68,7 @@
 
 ## 4. 待完善项（迭代计划）
 
-1. B1 管道协议具体威胁建模（消息格式、重放窗口、握手段差）——随 M1-T4 设计稿产出。
+1. ~~B1 管道协议具体威胁建模~~——**已完成（2026-11-14，M1-T4）**：见 §2 B1 状态块。
 2. B2 故障注入威胁清单——随 M1-T6 fault-injection 场景产出。
 3. B3 控制面授权模型——M2 控制面任务开启时正式化（可能出新 ADR）。
 4. STRIDE 完整评分（DREAD 或类似）——G2 前完成。
