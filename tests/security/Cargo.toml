@@ -10,5 +10,14 @@ description = "M1-T4 security & async-IO race tests (P1-1/P1-2): real cross-proc
 media-core = { path = "../../runtime/media-core" }
 device-bridge = { path = "../../runtime/device-bridge" }
 
+[dev-dependencies]
+tokio = { version = "1.47", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "macros",
+    "io-util",
+] }
+
 [lints]
 workspace = true
