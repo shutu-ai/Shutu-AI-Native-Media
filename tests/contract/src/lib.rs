@@ -432,3 +432,344 @@ mod buffer_contract_tests {
         assert_eq!(buf.levels().bytes, 1_382_400 + 3_686_400);
     }
 }
+
+// ============================================================================
+// control-v0.1 传输契约测试（M1-T4）。
+// 金样本：`golden/control_v01.txt`——独立 Python 推导（tests/contract/golden/
+// control_golden_gen.py，与 Rust 实现零共享代码）。进程内编解码语义；
+// 真实双进程传输归 tests/security + perf harness（AGENTS §4 边界）。
+// ============================================================================
+#[cfg(test)]
+mod control_codec_tests {
+    use std::collections::HashMap;
+
+    use device_bridge::control as ctl;
+    use media_core::envelope::{EnvelopePixelFormat, FrameEnvelope, PlaneLayout};
+
+    use crate::support::{hex_to_bytes, parse_golden};
+
+    const CONTROL_GOLDEN: &str = include_str!("../golden/control_v01.txt");
+
+    type GoldenVector = crate::support::GoldenVector;
+
+    fn vectors() -> Vec<GoldenVector> {
+        parse_golden(CONTROL_GOLDEN)
+    }
+
+    fn find<'a>(vs: &'a [GoldenVector], name: &str) -> &'a GoldenVector {
+        vs.iter()
+            .find(|v| v.name == name)
+            .unwrap_or_else(|| panic!("vector {name} missing from control golden file"))
+    }
+
+    fn field_map(v: &GoldenVector) -> HashMap<String, String> {
+        v.fields
+            .as_ref()
+            .unwrap_or_else(|| panic!("vector {} lacks FIELDS", v.name))
+            .split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, val)| (k.to_string(), val.to_string()))
+            .map(|(k, val)| (k.to_string(), val.to_string()))
+            .collect()
+    }
+
+    fn bgra_micro() -> FrameEnvelope {
+        FrameEnvelope {
+            seq: 1,
+            generation: 1,
+            pts_ns: 33_333_333,
+            duration_ns: 33_333_333,
+            graph_version: 1,
+            format: EnvelopePixelFormat::Bgra,
+            width: 4,
+            height: 4,
+            planes: [
+                PlaneLayout {
+                    stride: 16,
+                    offset: 0,
+                },
+                PlaneLayout::ZERO,
+                PlaneLayout::ZERO,
+                PlaneLayout::ZERO,
+            ],
+            payload_len: 64,
+        }
+    }
+
+    #[test]
+    fn control_golden_file_has_expected_shape() {
+        let vs = vectors();
+        let valid = vs.iter().filter(|v| v.expect_kind.is_none()).count();
+        let errors = vs.iter().filter(|v| v.expect_kind.is_some()).count();
+        assert_eq!(valid, 9, "9 VALID vectors (8 control canonical + 1 frame)");
+        assert_eq!(errors, 17, "17 ERROR vectors");
+    }
+
+    #[test]
+    fn valid_vectors_decode_and_match_fields() {
+        let vs = vectors();
+        for v in vs.iter().filter(|v| v.expect_kind.is_none()) {
+            let bytes = hex_to_bytes(&v.hex);
+            let msg = ctl::decode_record(&bytes)
+                .unwrap_or_else(|e| panic!("vector {} must decode: {e:?}", v.name));
+            let f = field_map(v);
+            // 控制类分支统一先剥 WireMessage::Control。
+            fn as_control<'a>(m: &'a ctl::WireMessage<'_>) -> &'a ctl::ControlMessage {
+                match m {
+                    ctl::WireMessage::Control(c) => c,
+                    ctl::WireMessage::Frame(_) => panic!("control kind expected"),
+                }
+            }
+            let kind_name = match f.get("kind") {
+                Some(k) => k.as_str(),
+                None => panic!("kind field missing"),
+            };
+            match kind_name {
+                "HELLO" => {
+                    let ctl::ControlMessage::Hello(h) = as_control(&msg) else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(h.proto_ver, ctl::PROTOCOL_VERSION);
+                    assert_eq!(h.client_pid, 4242);
+                    assert_eq!(h.session_id, 7);
+                    assert_eq!(h.client_nonce, 0x1234_5678);
+                    assert_eq!(h.track_id, 1);
+                    // 重编码逐字节一致（编码器是解码的逆）。
+                    let mut out = Vec::new();
+                    ctl::encode_control(
+                        &ctl::ControlMessage::Hello(ctl::Hello {
+                            proto_ver: h.proto_ver,
+                            client_pid: h.client_pid,
+                            session_id: h.session_id,
+                            client_nonce: h.client_nonce,
+                            track_id: h.track_id,
+                        }),
+                        &mut out,
+                    )
+                    .unwrap_or_else(|e| panic!("encode must succeed: {e}"));
+                    assert_eq!(out, bytes, "{}: re-encode must be byte-identical", v.name);
+                }
+                "HELLO_ACK" => {
+                    let ctl::ControlMessage::HelloAck(a) = as_control(&msg) else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(a.server_pid, 8123);
+                    assert_eq!(
+                        a.challenge,
+                        (0..32u8).collect::<Vec<_>>()[..],
+                        "{}: challenge must survive transport verbatim",
+                        v.name
+                    );
+                }
+                "HANDSHAKE_CONFIRM" => {
+                    let ctl::ControlMessage::HandshakeConfirm(c) = as_control(&msg) else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(c.client_nonce, 0x1234_5678);
+                    assert_eq!(c.challenge_echo, (0..32u8).collect::<Vec<_>>()[..]);
+                }
+                "HEARTBEAT" => {
+                    let ctl::ControlMessage::Heartbeat(hb) = as_control(&msg) else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(hb.counter, 3);
+                }
+                "FORMAT_ANNOUNCE" => {
+                    let ctl::ControlMessage::FormatAnnounce(fa) = as_control(&msg) else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(fa.format, EnvelopePixelFormat::Nv12);
+                    assert_eq!(fa.width, 1280);
+                    assert_eq!(fa.height, 720);
+                    assert_eq!(fa.fps_milli, 30_000);
+                    assert_eq!(fa.graph_version, 1);
+                    assert_eq!(fa.max_frame_bytes, 1_382_400);
+                }
+                "HEALTH" => {
+                    let ctl::ControlMessage::Health(h) = as_control(&msg) else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(h.state, ctl::HealthState::Serving);
+                    assert_eq!(h.backlog_frames, 2);
+                    assert_eq!(h.dropped_total, 5);
+                    assert_eq!(h.delivered_total, 42);
+                    assert_eq!(h.uptime_ms, 65_000);
+                }
+                "SHUTDOWN" => {
+                    let ctl::ControlMessage::Shutdown(s) = as_control(&msg) else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(s.reason, ctl::ShutdownReason::Normal);
+                }
+                "ERROR" => {
+                    let ctl::ControlMessage::Error(e) = as_control(&msg) else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(e.code, ctl::err_code::BAD_VERSION);
+                    assert_eq!(ctl::err_code::name(e.code), Some("BadVersion"));
+                    assert_eq!(e.context_seq, 7);
+                }
+                "FRAME" => {
+                    let ctl::WireMessage::Frame(fr) = &msg else {
+                        panic!("{}: wrong kind", v.name)
+                    };
+                    assert_eq!(fr.envelope.seq, 1);
+                    assert_eq!(fr.envelope.generation, 1);
+                    assert_eq!(fr.envelope.format, EnvelopePixelFormat::Bgra);
+                    assert_eq!(fr.envelope.width, 4);
+                    assert_eq!(fr.envelope.height, 4);
+                    assert_eq!(fr.envelope.payload_len, 64);
+                    assert_eq!(fr.payload.len(), 64);
+                    assert_eq!(
+                        fr.payload,
+                        (0u32..64)
+                            .map(|i| ((i * 7 + 3) & 0xFF) as u8)
+                            .collect::<Vec<_>>(),
+                        "{}: full payload bytes must be intact (not header-only)",
+                        v.name
+                    );
+                    // 重编码逐字节一致。
+                    let mut out = Vec::new();
+                    ctl::encode_frame(&fr.envelope, fr.payload, &mut out)
+                        .unwrap_or_else(|e| panic!("encode must succeed: {e}"));
+                    assert_eq!(out, bytes, "{}: frame re-encode byte-identical", v.name);
+                }
+                other => panic!("{}: unknown kind {other}", v.name),
+            }
+        }
+    }
+
+    #[test]
+    fn error_vectors_fail_closed_with_expected_kind() {
+        for v in vectors().into_iter().filter(|v| v.expect_kind.is_some()) {
+            let bytes = hex_to_bytes(&v.hex);
+            let err = match ctl::decode_record(&bytes) {
+                Ok(_) => panic!("vector {} must be rejected", v.name),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err.kind(),
+                match v.expect_kind.as_deref() {
+                    Some(k) => k,
+                    None => panic!("expect_kind missing"),
+                },
+                "vector {}: wrong failure kind ({err:?})",
+                v.name
+            );
+        }
+        // find() 必须被使用（防止向量化简丢失覆盖的静态断言）。
+        assert!(find(&vectors(), "bad_record_version").expect_kind.is_some());
+    }
+
+    #[test]
+    fn truncated_record_header_rejected() {
+        // < 8 字节的记录头连分帧都不可能——必须在读头阶段即拒。
+        let bytes = [0u8; 7];
+        let err = match ctl::decode_record_header(&bytes) {
+            Ok(_) => panic!("truncated header must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), "Truncated");
+    }
+
+    #[test]
+    fn control_message_roundtrips_are_byte_exact() {
+        let cases: Vec<ctl::ControlMessage> = vec![
+            ctl::ControlMessage::Hello(ctl::Hello {
+                proto_ver: 1,
+                client_pid: 9_999,
+                session_id: 0xABCD,
+                client_nonce: 0x0102_0304_0506_0708,
+                track_id: 1,
+            }),
+            ctl::ControlMessage::HelloAck(ctl::HelloAck {
+                proto_ver: 1,
+                server_pid: 1_000,
+                server_nonce: 7,
+                challenge: [0xEE; 32],
+            }),
+            ctl::ControlMessage::HandshakeConfirm(ctl::HandshakeConfirm {
+                client_nonce: 0x0102_0304_0506_0708,
+                challenge_echo: [0xEE; 32],
+            }),
+            ctl::ControlMessage::Heartbeat(ctl::Heartbeat { counter: 99 }),
+            ctl::ControlMessage::FormatAnnounce(ctl::FormatAnnounce {
+                format: EnvelopePixelFormat::Bgra,
+                width: 1920,
+                height: 1080,
+                fps_milli: 30_000,
+                graph_version: 3,
+                max_frame_bytes: 8_294_400,
+            }),
+            ctl::ControlMessage::Health(ctl::Health {
+                state: ctl::HealthState::Degraded,
+                backlog_frames: 3,
+                dropped_total: 1,
+                delivered_total: 1_000,
+                uptime_ms: 5_432,
+            }),
+            ctl::ControlMessage::Shutdown(ctl::Shutdown {
+                reason: ctl::ShutdownReason::Restart,
+            }),
+            ctl::ControlMessage::Error(ctl::ErrorMsg {
+                code: ctl::err_code::SEQ_REPLAY,
+                context_seq: 41,
+            }),
+        ];
+        for msg in cases {
+            let mut out = Vec::new();
+            ctl::encode_control(&msg, &mut out)
+                .unwrap_or_else(|e| panic!("encode must succeed: {e}"));
+            let decoded =
+                ctl::decode_record(&out).unwrap_or_else(|e| panic!("decode must succeed: {e}"));
+            let ctl::WireMessage::Control(back) = decoded else {
+                panic!("control kind expected");
+            };
+            assert_eq!(back, msg, "roundtrip must preserve {msg:?}");
+        }
+    }
+
+    #[test]
+    fn frame_record_roundtrip_and_error_code_names() {
+        let payload: Vec<u8> = (0u32..64).map(|i| (i * 3) as u8).collect();
+        let mut out = Vec::new();
+        ctl::encode_frame(&bgra_micro(), &payload, &mut out)
+            .unwrap_or_else(|e| panic!("encode must succeed: {e}"));
+        let decoded =
+            ctl::decode_record(&out).unwrap_or_else(|e| panic!("decode must succeed: {e}"));
+        let ctl::WireMessage::Frame(fr) = decoded else {
+            panic!("frame expected");
+        };
+        assert_eq!(fr.envelope, bgra_micro());
+        assert_eq!(fr.payload, payload.as_slice());
+
+        // 错误码表：kind 名稳定，跨语言锚点。
+        assert_eq!(
+            ctl::err_code::name(ctl::err_code::BAD_LENGTH),
+            Some("BadLength")
+        );
+        assert_eq!(
+            ctl::err_code::name(ctl::err_code::STALE_GENERATION),
+            Some("StaleGeneration")
+        );
+        assert_eq!(
+            ctl::err_code::name(0x0001_9999),
+            None,
+            "unknown code has no stable name"
+        );
+    }
+
+    #[test]
+    fn oversize_body_len_refused_before_allocation() {
+        // 记录头声明巨大 body——解码器必须先验上限再谈分配（禁未验证大块分配）。
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&ctl::kind::FRAME.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        let err = match ctl::decode_record(&bytes) {
+            Ok(_) => panic!("oversize claim must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), "BadLength");
+    }
+}
