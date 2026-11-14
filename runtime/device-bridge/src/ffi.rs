@@ -18,7 +18,9 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandl
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -28,6 +30,9 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Pipes::{
@@ -412,14 +417,51 @@ pub fn current_process_handle_count() -> Result<u32, FfiError> {
     Ok(count)
 }
 
+/// 当前进程线程数（TH32CS_SNAPTHREAD 快照遍历——P1-2 线程退出断言：
+/// 连接/断开循环前后线程数不得增长）。
+///
+/// # Errors
+/// 快照创建或 Thread32First 失败。
+pub fn current_process_thread_count() -> Result<u32, FfiError> {
+    let pid = std::process::id();
+    // SAFETY: TH32CS_SNAPTHREAD 系统级快照（th32ProcessID=0 = 全部进程）；
+    // 失败返回 INVALID_HANDLE_VALUE。
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return Err(last_error("CreateToolhelp32Snapshot"));
+    }
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    // SAFETY: entry.dwSize 已按结构体大小初始化；snap 为合法快照句柄。
+    if unsafe { Thread32First(snap, &mut entry) } == 0 {
+        let e = last_error("Thread32First");
+        // SAFETY: 快照遍历失败，句柄归本函数关闭。
+        unsafe { CloseHandle(snap) };
+        return Err(e);
+    }
+    let mut count: u32 = 0;
+    loop {
+        if entry.th32OwnerProcessID == pid {
+            count += 1;
+        }
+        // SAFETY: 同上（Thread32Next 以返回 0 表示遍历结束）。
+        if unsafe { Thread32Next(snap, &mut entry) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: 遍历完毕，快照句柄归本函数关闭。
+    unsafe { CloseHandle(snap) };
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::windows::io::AsHandle;
 
     use super::{
         create_named_pipe_w, current_process_cpu_times, current_process_handle_count,
-        current_process_memory, pipe_peer_pid, process_image_path, process_sid_string, qpc_now_ns,
-        random_bytes, FIRST_PIPE_INSTANCE,
+        current_process_memory, current_process_thread_count, pipe_peer_pid, process_image_path,
+        process_sid_string, qpc_now_ns, random_bytes, FIRST_PIPE_INSTANCE,
     };
 
     /// PIPE_ACCESS_DUPLEX（服务端 open_mode 组合的最常用值）。
@@ -597,5 +639,14 @@ mod tests {
             .read_exact(&mut buf)
             .unwrap_or_else(|e| panic!("server read: {e:?}"));
         assert_eq!(&buf, b"PING");
+    }
+
+    /// 线程计数：正值 + 合理上界（测试进程快照遍历正确性的最低要求）。
+    #[test]
+    fn current_thread_count_is_positive_and_sane() {
+        let n = current_process_thread_count()
+            .unwrap_or_else(|e| panic!("current_process_thread_count failed: {e}"));
+        assert!(n > 0, "任何活进程线程数必须为正");
+        assert!(n <= 512, "测试进程线程数异常: {n}");
     }
 }
