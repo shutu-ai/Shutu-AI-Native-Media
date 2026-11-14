@@ -266,8 +266,6 @@ impl PipeClient {
 
         loop {
             let read_deadline = Instant::now() + self.cfg.record_read_timeout;
-            // 段3c 起点（头 read_exact 前；心跳/通告迭代不产生样本）
-            let t_read_start = ffi::qpc_now_ns().unwrap_or(0);
             tokio::select! {
                 r = tokio::time::timeout_at(read_deadline.into(), reader.read_exact(&mut header)) => {
                     match r {
@@ -285,6 +283,9 @@ impl PipeClient {
                     // body_len 已由头解码限长（≤ 上限才放行）——分配有据（fail-closed）
                     let mut body = vec![0u8; hdr.body_len as usize];
                     let body_deadline = Instant::now() + self.cfg.record_read_timeout;
+                    // 段3c 起点（体 read_exact 前——头读取等待含生产者节拍间隙，
+                    // 属调度而非传输，不计入；PERF_PLAN v1.1.1 §4.4 修正）
+                    let t_read_start = ffi::qpc_now_ns().unwrap_or(0);
                     match tokio::time::timeout_at(body_deadline.into(), reader.read_exact(&mut body)).await {
                         Err(_elapsed) => break Ok(ClientEnd::Disconnected("record body timeout".into())),
                         Ok(Err(e)) => break Ok(ClientEnd::Disconnected(format!("read body: {e}"))),
@@ -438,6 +439,22 @@ impl PipeClient {
 /// `ERROR_PIPE_BUSY`（231）：所有管道实例均忙（单会话被占）。
 const ERROR_PIPE_BUSY: i32 = 231;
 
+/// 归一化管道全名：补 `\\.\pipe\` 前缀；并修复 shell 层反斜杠折叠
+/// （Git Bash/MSYS 把 `\\.\pipe\x` 折叠为 `\.\pipe\x`——2026-11-14 复评实测）。
+///
+/// 合法输入三型：裸名（`shutu-x`）→ 全名；全名原样；折叠名修复为全名。
+#[must_use]
+pub fn full_pipe_name(name: impl Into<String>) -> String {
+    let n = name.into();
+    if let Some(rest) = n.strip_prefix("\\.\\pipe\\") {
+        return format!("\\\\.\\pipe\\{rest}");
+    }
+    if n.starts_with("\\\\.\\pipe\\") {
+        return n;
+    }
+    format!("\\\\.\\pipe\\{n}")
+}
+
 // —— 与 session.rs 同构的有界 I/O 小件（客户端独立持有，避免跨模块耦合） ——
 
 /// 有界写（超时/失败即 Err——绝不无限等待）。
@@ -496,10 +513,21 @@ mod tests {
 
     use tokio::time::Instant as TokioInstant;
 
-    use super::{ClientConfig, ClientEnd, FrameAnchor, PipeClient};
+    use super::{full_pipe_name, ClientConfig, ClientEnd, FrameAnchor, PipeClient};
     use crate::control as ctl;
     use crate::server::{spawn_server, ServerConfig};
     use media_core::prelude::{EnvelopePixelFormat, FrameEnvelope, PlaneLayout};
+
+    /// 管道名归一化：裸名补前缀、全名原样、MSYS 折叠名修复。
+    #[test]
+    fn full_pipe_name_normalizes_three_input_forms() {
+        assert_eq!(full_pipe_name("shutu-x"), "\\\\.\\pipe\\shutu-x");
+        assert_eq!(
+            full_pipe_name("\\\\.\\pipe\\shutu-x"),
+            "\\\\.\\pipe\\shutu-x"
+        );
+        assert_eq!(full_pipe_name("\\.\\pipe\\shutu-x"), "\\\\.\\pipe\\shutu-x");
+    }
 
     /// 缩短时限的服务端配置（与会话测试一致的 fail-closed 行为）。
     fn short_server_cfg(name: &str, idle: Duration) -> ServerConfig {

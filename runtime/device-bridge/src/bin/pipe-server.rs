@@ -89,7 +89,8 @@ fn parse_args() -> Result<Args, String> {
         i += 1;
     }
     Ok(Args {
-        name: name.ok_or_else(|| "缺少 --name".to_string())?,
+        // 管道名归一化（补 `\\.\pipe\` 前缀 / 修复 shell 反斜杠折叠）
+        name: device_bridge::client::full_pipe_name(name.ok_or_else(|| "缺少 --name".to_string())?),
         frames,
         size,
         fps,

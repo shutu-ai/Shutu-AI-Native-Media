@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 /// 客户端侧分段样本（ns；仅帧记录计入——心跳/格式通告不污染分位）。
 #[derive(Debug, Default)]
 pub struct StageSamples {
-    /// 段3c：头 `read_exact` 起点 → 体 `read_exact` 完成（含内核投递与调度间隙）。
+    /// 段3c：体 `read_exact` 起点 → 体 `read_exact` 完成（字节流消费窗口；
+    /// 头读取等待含生产者节拍间隙，不计入——v1.1.1 方法修正）。
     read_io_ns: Vec<u64>,
     /// 段4：体读取完成 → 记录解码完成（分配 + 拼接 + 校验解码 + 重放锚）。
     decode_ns: Vec<u64>,
