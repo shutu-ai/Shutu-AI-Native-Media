@@ -93,6 +93,10 @@ pub struct ProcessMemory {
     pub working_set: u64,
     /// 私有提交（PagefileUsage）。
     pub private_bytes: u64,
+    /// 工作集峰值（PeakWorkingSetSize）。
+    pub peak_working_set: u64,
+    /// 私有提交峰值（PeakPagefileUsage）。
+    pub peak_private_bytes: u64,
 }
 
 /// 以显式 SDDL DACL 创建命名管道实例（字节模式 + 重叠 I/O 由调用方组合进
@@ -399,6 +403,8 @@ pub fn current_process_memory() -> Result<ProcessMemory, FfiError> {
     Ok(ProcessMemory {
         working_set: counters.WorkingSetSize as u64,
         private_bytes: counters.PagefileUsage as u64,
+        peak_working_set: counters.PeakWorkingSetSize as u64,
+        peak_private_bytes: counters.PeakPagefileUsage as u64,
     })
 }
 
@@ -603,6 +609,14 @@ mod tests {
         let mem = current_process_memory().unwrap_or_else(|e| panic!("memory failed: {e}"));
         assert!(mem.working_set > 0, "工作集必须为正");
         assert!(mem.private_bytes > 0, "私有提交必须为正");
+        assert!(
+            mem.peak_working_set >= mem.working_set,
+            "工作集峰值必须 ≥ 当前值"
+        );
+        assert!(
+            mem.peak_private_bytes >= mem.private_bytes,
+            "私有提交峰值必须 ≥ 当前值"
+        );
         let handles =
             current_process_handle_count().unwrap_or_else(|e| panic!("handle_count failed: {e}"));
         assert!(handles > 10 && handles < 100_000, "句柄数异常: {handles}");

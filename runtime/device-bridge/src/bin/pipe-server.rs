@@ -37,6 +37,7 @@ struct Args {
     width: u16,
     height: u16,
     sddl: Option<String>,
+    generation: u64,
 }
 
 /// 手工参数解析（无 clap——依赖最小化，SBOM 封版前不新增）。
@@ -53,6 +54,7 @@ fn parse_args() -> Result<Args, String> {
     let mut width = 4u16;
     let mut height = 4u16;
     let mut sddl: Option<String> = None;
+    let mut generation = 1u64;
     let mut i = 0;
     // 取 argv[i+1] 并推进（i 以参数传入，避免闭包长期借用）
     let val = |argv: &[String], i: &mut usize| -> Result<String, String> {
@@ -77,6 +79,11 @@ fn parse_args() -> Result<Args, String> {
             "--width" => width = val(&argv, &mut i)?.parse().map_err(|_| "--width 非法")?,
             "--height" => height = val(&argv, &mut i)?.parse().map_err(|_| "--height 非法")?,
             "--sddl" => sddl = Some(val(&argv, &mut i)?),
+            "--generation" => {
+                generation = val(&argv, &mut i)?
+                    .parse()
+                    .map_err(|_| "--generation 非法")?
+            }
             other => return Err(format!("未知参数 {other}")),
         }
         i += 1;
@@ -90,6 +97,7 @@ fn parse_args() -> Result<Args, String> {
         width,
         height,
         sddl,
+        generation,
     })
 }
 
@@ -142,7 +150,7 @@ fn envelope_of(args: &Args, seq: u64, gen: u64, pts_ns: u64, payload_len: u32) -
         generation: gen,
         pts_ns,
         duration_ns: 33_333_333,
-        graph_version: 1,
+        graph_version: args.generation,
         format,
         width: args.width,
         height: args.height,
@@ -176,13 +184,13 @@ async fn serve(args: Args) -> Result<String, String> {
         width: args.width,
         height: args.height,
         fps_milli: args.fps * 1000,
-        graph_version: 1,
+        graph_version: args.generation,
         max_frame_bytes: ctl::limit::MAX_FRAME_PAYLOAD,
     });
 
     let payload_len = args.size.unwrap_or_else(|| required_bytes(&args));
     let mut payload = vec![0u8; payload_len as usize];
-    let gen = 1u64;
+    let gen = args.generation;
 
     // 等待会话建立（有界 10s）——无消费者时推帧会被 DropOldest 丢弃（设计行为，
     // 但生产/测量语义都要求「会话后推帧」）
@@ -193,6 +201,8 @@ async fn serve(args: Args) -> Result<String, String> {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // CPU/内存采样基线（perf 计量窗口起点 = 推帧开始）
+    let cpu_start = ffi::current_process_cpu_times().map_err(|e| format!("cpu_times: {e}"))?;
     let tick = Duration::from_millis(u64::from((1000 / args.fps.max(1)).max(1)));
     let mut ticker = tokio::time::interval(tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -225,9 +235,23 @@ async fn serve(args: Args) -> Result<String, String> {
     }
 
     let m = handle.metrics();
+    // perf 计量：CPU 增量（user+kernel 100ns → ms）与内存峰值（字节 → MB）
+    let cpu_end = ffi::current_process_cpu_times().map_err(|e| format!("cpu_times: {e}"))?;
+    let cpu_user_ms = (cpu_end.user_100ns.saturating_sub(cpu_start.user_100ns)) as f64 / 10_000.0;
+    let cpu_kernel_ms =
+        (cpu_end.kernel_100ns.saturating_sub(cpu_start.kernel_100ns)) as f64 / 10_000.0;
+    let mem = ffi::current_process_memory().map_err(|e| format!("memory: {e}"))?;
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
     Ok(format!(
-        "{{\"delivered_total\":{},\"dropped_total\":{},\"sessions_total\":{},\"rejected_total\":{},\"active_sessions\":{}}}",
-        m.delivered_total, m.dropped_total, m.sessions_total, m.rejected_total, m.active_sessions
+        "{{\"delivered_total\":{},\"dropped_total\":{},\"sessions_total\":{},\"rejected_total\":{},\"active_sessions\":{},\"generation\":{},\"cpu_user_ms\":{cpu_user_ms:.1},\"cpu_kernel_ms\":{cpu_kernel_ms:.1},\"peak_working_set_mb\":{:.1},\"peak_private_mb\":{:.1}}}",
+        m.delivered_total,
+        m.dropped_total,
+        m.sessions_total,
+        m.rejected_total,
+        m.active_sessions,
+        args.generation,
+        mb(mem.peak_working_set),
+        mb(mem.peak_private_bytes),
     ))
 }
 
