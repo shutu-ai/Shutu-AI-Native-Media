@@ -4,10 +4,37 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 publish.workspace = true
-description = "Virtual-device bridge shell. Transport policy is NOT hardcoded (ADR-012): Named Pipe control channel preferred; frame-carrier choice deferred to M1-T4/T5 measurements (P1-3)."
+description = "Virtual-device bridge. Named-pipe control channel + frame carrier (M1-T4, ADR-012 D1/D2): explicit DACL server, challenge handshake, bounded queues; Win32 FFI confined to `ffi` module."
 
 [dependencies]
 media-core = { path = "../media-core" }
+tokio = { version = "1.47", default-features = false, features = [
+    "rt-multi-thread",
+    "net",
+    "time",
+    "sync",
+    "macros",
+    "io-util",
+] }
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+] }
 
-[lints]
-workspace = true
+# 说明（M1-T4 决策，run decision.md 同步记录）：本 crate 不再继承 workspace lints，
+# 因 Win32 DACL/进程查询 FFI 需要 unsafe。unsafe 代码被限制在 `ffi` 模块内
+# （crate 级 #![deny(unsafe_code)] + 模块级 #![allow(unsafe_code)]，逐函数 SAFETY 注释），
+# 其余纪律（clippy all/unwrap/expect）与 workspace 保持一致。
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

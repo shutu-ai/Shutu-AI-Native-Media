@@ -6,6 +6,7 @@ members = [
     "runtime/device-bridge",
     "tests/contract",
     "tests/integration",
+    "tests/security",
 ]
 
 [workspace.package]
