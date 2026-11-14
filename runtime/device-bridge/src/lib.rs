@@ -16,6 +16,8 @@
 pub mod control;
 pub mod ffi;
 pub mod framebuffer;
+pub mod server;
+pub(crate) mod session;
 
 /// M1-T3 有界帧缓冲的公开再导出（传输无关；跨进程承载见 M1-T4/T5）。
 pub mod prelude {

@@ -14,7 +14,9 @@
 //!   （跨会话 token 查询按 M0-T4 V3 结论预期会失败——那是身份模型的既定边界，
 //!   不是缺陷）。
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
+
+use tokio::net::windows::named_pipe::NamedPipeServer;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, FILETIME, HANDLE};
 use windows_sys::Win32::Security::Authorization::{
@@ -24,7 +26,9 @@ use windows_sys::Win32::Security::Cryptography::ProcessPrng;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_FIRST_PIPE_INSTANCE;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+};
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
 };
@@ -164,6 +168,30 @@ pub fn create_named_pipe_w(
 
 /// FILE_FLAG_FIRST_PIPE_INSTANCE（导出供调用方组合 open_mode；本模块不隐藏语义）。
 pub const FIRST_PIPE_INSTANCE: u32 = FILE_FLAG_FIRST_PIPE_INSTANCE;
+
+/// FILE_FLAG_OVERLAPPED（tokio 引擎要求：异步句柄必须带此标志，ADR-012 S5/P1-2）。
+pub const OVERLAPPED: u32 = FILE_FLAG_OVERLAPPED;
+
+/// [`OwnedHandle`]（来自 [`create_named_pipe_w`]）移交给 tokio 异步引擎。
+///
+/// 所有权完整移交：成功后 tokio 负责 CloseHandle；若 tokio 注册失败（如
+/// 运行时未启用 IO driver），句柄在返回错误前被重新接管并关闭（不泄漏）。
+///
+/// # Errors
+/// tokio PollEvented 注册失败（运行时无 IO driver 等）。
+pub fn pipe_handle_to_tokio_server(handle: OwnedHandle) -> std::io::Result<NamedPipeServer> {
+    let raw = handle.into_raw_handle();
+    // SAFETY: raw 为 CreateNamedPipeW 返回的合法重叠管道句柄，所有权随
+    // into_raw_handle 交出；成功后由 tokio 独占并在 Drop 时 CloseHandle。
+    match unsafe { NamedPipeServer::from_raw_handle(raw) } {
+        Ok(server) => Ok(server),
+        Err(e) => {
+            // SAFETY: tokio 注册失败未消耗句柄，重新接管以保证 Drop 关闭（不泄漏）。
+            drop(unsafe { OwnedHandle::from_raw_handle(raw) });
+            Err(e)
+        }
+    }
+}
 
 /// 查询管道对端进程 PID。
 ///
@@ -495,6 +523,14 @@ mod tests {
     /// CPU/内存/句柄查询返回健全值（P1-3 测量输入可用性）。
     #[test]
     fn process_metrics_are_sane() {
+        // Windows（tickless）对进程 CPU 时间按时钟滴答惰性入账：空闲/短命进程的
+        // user/kernel 可合法地保持 0（实测 GetProcessTimes 成功返回 0/0）。自旋
+        // 50ms 制造确定性计费窗口（强制滴答出现）——与 P1-3 实测「预热后测差值」
+        // 的用法一致；睡眠等待不会入账，不可用作预热。
+        let spin_start = std::time::Instant::now();
+        while spin_start.elapsed() < std::time::Duration::from_millis(50) {
+            std::hint::black_box(());
+        }
         let cpu = current_process_cpu_times().unwrap_or_else(|e| panic!("cpu_times failed: {e}"));
         assert!(cpu.user_100ns + cpu.kernel_100ns > 0, "CPU 累计必须为正");
         let mem = current_process_memory().unwrap_or_else(|e| panic!("memory failed: {e}"));
@@ -503,5 +539,29 @@ mod tests {
         let handles =
             current_process_handle_count().unwrap_or_else(|e| panic!("handle_count failed: {e}"));
         assert!(handles > 10 && handles < 100_000, "句柄数异常: {handles}");
+    }
+
+    /// 隔离对照：**纯同步**（无 tokio/IOCP）命名管道回显——定位问题层次。
+    #[test]
+    fn sync_pipe_echo() {
+        use std::io::{Read, Write};
+        let name = test_pipe_name("sync-echo");
+        // DUPLEX 阻塞模式（无 OVERLAPPED）
+        let handle = create_named_pipe_w(&name, 3u32, 0u32, 1, 4096, 4096, None)
+            .unwrap_or_else(|e| panic!("create failed: {e}"));
+        let mut server = std::fs::File::from(handle);
+        let mut client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&name)
+            .unwrap_or_else(|e| panic!("client open failed: {e}"));
+        client
+            .write_all(b"PING")
+            .unwrap_or_else(|e| panic!("client write: {e:?}"));
+        let mut buf = [0u8; 4];
+        server
+            .read_exact(&mut buf)
+            .unwrap_or_else(|e| panic!("server read: {e:?}"));
+        assert_eq!(&buf, b"PING");
     }
 }
