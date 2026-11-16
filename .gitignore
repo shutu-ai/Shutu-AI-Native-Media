@@ -22,3 +22,9 @@ third_party/Windows-Camera/
 .vscode/
 
 __pycache__/
+
+# M1-T5 C++ build intermediates & binaries (evidence via run manifest hashes)
+platforms/windows/virtual-camera/shutu-integ/obj/
+platforms/windows/virtual-camera/shutu-integ/out/
+platforms/windows/virtual-camera/shutu-tests/obj/
+platforms/windows/virtual-camera/shutu-tests/out/

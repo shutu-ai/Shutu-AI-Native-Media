@@ -1,0 +1,69 @@
+// shutu_trace.h -- minimal append-only trace for cross-token diagnosis (M1-T5).
+//
+// Real-machine finding: same-binary pair works same-session (S1/S2) but the
+// Frame Server (LocalService) client ghost-closes right after HANDSHAKE_CONFIRM.
+// This tracer logs client-side state transitions to a LocalService-writable
+// fixed path so one real-machine run pinpoints the drop. Writes happen ONLY at
+// state transitions (never per frame), so the COM-callback budget is untouched.
+//
+// Hardened (2026-11-15, attempt-8 finding: zero files appeared even though the
+// traced code provably ran -- a connection was observed server-side):
+// - create the target directory explicitly before fopen (errno from fopen_s
+//   is otherwise invisible);
+// - fall back to C:\ProgramData\Shutu (Authenticated Users can create dirs
+//   there) when the service-profile path cannot be opened;
+// - mirror every line to OutputDebugStringA (free, no filesystem dependency).
+// Open failure = silently disabled (diagnostics must never break the client).
+
+#ifndef SHUTU_TRACE_H
+#define SHUTU_TRACE_H
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <windows.h>
+
+namespace shutu_trace {
+
+inline void EmitLine(const char* line) {
+    OutputDebugStringA(line);
+    OutputDebugStringA("\n");
+    static const char* kDirs[] = {
+        "C:\\Windows\\ServiceProfiles\\LocalService\\AppData\\Local\\Temp",
+        "C:\\ProgramData\\Shutu",
+    };
+    for (const char* dir : kDirs) {
+        (void)CreateDirectoryA(dir, nullptr);  // ERROR_ALREADY_EXISTS is fine.
+        char path[MAX_PATH];
+        if (sprintf_s(path, "%s\\shutu_vcam_trace.log", dir) <= 0) {
+            return;
+        }
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "a") != 0 || f == nullptr) {
+            continue;  // try the next path
+        }
+        fprintf(f, "%s\n", line);
+        fclose(f);
+        return;  // first path that opens wins (no dual-file writes)
+    }
+}
+
+inline void Write(const char* fmt, ...) {
+    char line[512];
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    const int n = sprintf_s(line, "[%02u:%02u:%02u.%03u %lu] ",
+                            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                            GetCurrentProcessId());
+    if (n <= 0) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    (void)vsnprintf_s(line + n, sizeof(line) - (size_t)n, _TRUNCATE, fmt, args);
+    va_end(args);
+    EmitLine(line);
+}
+
+}  // namespace shutu_trace
+
+#endif  // SHUTU_TRACE_H

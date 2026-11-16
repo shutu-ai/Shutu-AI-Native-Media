@@ -14,7 +14,7 @@
 | M1-T2 | `testsrc → processing → appsink` 基础视频图 | M1-T1 | — | 已完成（run G1-20261114-085728-657b） |
 | M1-T3 | 传输无关 FrameEnvelope、帧缓冲抽象与契约测试（2026-11-14 重定义，ADR-012 方案 B） | M1-T1 | — | 已完成（run G1-20261114-104836-24c7） |
 | M1-T4 | Named Pipe 控制通道 + 候选帧承载实测（版本化、ACL、身份校验；P1-1/P1-2/P1-3） | M1-T1, M1-T3 | — | 已完成（run G1-20261114-152216-c04d；P1-3 判定 NO_GO ⇒ ADR-013 Proposed 待用户确认，M1-T5 数据路径集成暂停） |
-| M1-T5 | VirtualCamera MediaSource 接入已验证的 Device Bridge 帧承载通道 | M0-T4, M1-T3, M1-T4 | — | 未开始 |
+| M1-T5 | VirtualCamera MediaSource 接入已验证的 Device Bridge 帧承载通道 | M0-T4, M1-T3, M1-T4 | — | 已完成（run G1-20261115-151457-d414；真机冒烟判据达成：Frame Server 消费 sessions_total=1/delivered=38，2026-11-16，已完整回滚；时域缺陷真机定位修复） |
 | M1-T6 | 端到端验证 + 多消费者/用户切换/重复安装卸载 | M1-T2, M1-T3, M1-T4, M1-T5 | — | 未开始 |
 | M1-T7 | 物理摄像头输入接入（权限、防争抢） | M1-T6 | — | 未开始 |
 | M1-T8 | **G1 Gate 汇总**（30min、kill 备用画面、NFR-01/03/07 初步；AGG） | M1-T6, M1-T7 终态（AGG） | — | 未开始 |
@@ -242,7 +242,7 @@ M0-T4（R-02 决策）、M1-T3（FrameEnvelope 契约）、M1-T4（控制通道�
 **10. 应保留的测试证据**
 `build.log`（C++ 构建含警告清单）、`test-results.json`、`screenshots/`（真机冒烟）、`device-enumeration.txt`。
 
-**11. 状态**：未开始（2026-11-14 修订：ring 读帧 → 已验证帧承载通道；承载条件式 per ADR-012 D2）
+**11. 状态**：**已完成（2026-11-16，run `G1-20261115-151457-d414`）**——IPC 读端（client_core/pipe_client/frame_stage + 金样 43 向量 + 单测 227 检查全绿）+ 真实双进程通道集成 S1/S2（真机缺陷修复后 S1 reconnects=0、S2 delivered_at_first_reconnect=60）+ **真机冒烟判据达成**（Frame Server svchost 消费：`ps_attempt12.json` sessions_total=1/delivered_total=38；客户端 trace ack srv_pid==pipe_pid → HANDSHAKE_CONFIRM → frame #1 len=460800 → delivered=37 recon=0 corrupt=0；「编译+注册+读到测试帧」完成）+ 完整回滚验证（设备卸载/reg 删除/DIR-REMOVED）。真机三根因定位与修复：①首连时域错位（now_=0，OnConnected 前 OnTick 锚定）②pipe-server 默认 SDDL 不授 LocalService（err=5→显式 `--sddl` 含 LS grant，部署配置必须项）③keepalive 隔夜睡眠死亡（基础设施）。上游差异清单 `platforms/windows/virtual-camera/DIFF_NOTES.md`（D1 30→300 样本流窗、时域锚定、S3-1 fail-open 细化、诊断 trace）；SYS_CHANGE 全登记并回滚（decision.md）；P1-1 真机正向路径补强 + 新登记 P2-1（HELLO 共享密钥）；screenshots 属 M1-T6 共享真机证据（本 run 无截图，decision.md 已注明）。原状态行（2026-11-14 修订）：ring 读帧 → 已验证帧承载通道；承载条件式 per ADR-012 D2
 
 ---
 

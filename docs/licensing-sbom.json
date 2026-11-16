@@ -1,10 +1,10 @@
 {
   "schema_version": "1.0",
-  "sbom_version": "0.6",
-  "generated_at": "2026-11-14T11:30:00+02:00",
-  "task": "M1-T3",
-  "run_id": "G1-20261114-104836-24c7",
-  "note": "滚动仓库级 SBOM（AGENTS §6）：引入依赖即逐包登记；Cargo.lock 为闭包权威。MSRS pin（kstring 2.0.2，rustc 1.95.0）自 v0.4 保持。",
+  "sbom_version": "0.7",
+  "generated_at": "2026-11-15T15:55:00+02:00",
+  "task": "M1-T5",
+  "run_id": "G1-20261115-151457-d414",
+  "note": "M1-T5：新增 vendored Windows-Camera 官方 Sample（含 3 个 NuGet 依赖）。C++ IPC 读端编译进该 Sample 的 VirtualCameraMediaSource.dll；上库例外见 .gitignore（third_party 目录本体不入库，按 commit 锁定）。",
   "version_chain": [
     {
       "sbom_version": "0.1",
@@ -33,6 +33,12 @@
       "location": "artifacts/G1/G1-20261114-104836-24c7/licensing-sbom.json",
       "entries_added": 0,
       "note": "+0 第三方 +1 自有 crate（shutu-contract-tests）：M1-T3 金样本路线刻意零新第三方依赖（手写解析器替代 serde），避免 SBOM 膨胀"
+    },
+    {
+      "sbom_version": "0.7",
+      "location": "artifacts/G1/G1-20261115-151457-d414/licensing-sbom.json",
+      "entries_added": 4,
+      "note": "vendored Windows-Camera Sample（commit 锁定）+ 3 NuGet 包（CppWinRT/WIL/VCRTForwarders），M1-T5 C++ 读端宿主依赖"
     }
   ],
   "entries_v0_4": [
@@ -194,6 +200,48 @@
       "distribution_terms": "不适用（自有测试 crate，不随产品分发）",
       "update_channel": "本仓库",
       "role": "M1-T3 FrameEnvelope 金样本契约测试 + 有界帧缓冲契约测试"
+    }
+  ],
+  "entries_v0_7": [
+    {
+      "component": "microsoft/Windows-Camera（vendored 官方 Sample，含 VirtualCameraMediaSource）",
+      "version": "commit 626f8b19c5f367602f2e89c6b314573d3776c9df (2026-09-21)",
+      "source": "https://github.com/microsoft/Windows-Camera.git（third_party/Windows-Camera，目录 .gitignore，按 commit 锁定）",
+      "license": "MIT（LICENSE: Copyright (c) Microsoft Corporation）",
+      "linking": "static（源码编译进 VirtualCameraMediaSource.dll；M1-T5 对 SimpleMediaStream/双 vcxproj 做最小补丁，见 DIFF_NOTES）",
+      "distribution_terms": "MIT 允许再分发（保留版权与许可声明）；Sample 代码仅作开发参考，产品化前按 ADR 复审",
+      "update_channel": "上游 GitHub（re-vendor + 重新对 patch）",
+      "role": "M1-T5 MF MediaSource 宿主：Frame Server 枚举的虚拟摄像头 Sample，接入 Shutu IPC 读端"
+    },
+    {
+      "component": "Microsoft.Windows.CppWinRT",
+      "version": "3.0.260520.1（NuGet）",
+      "source": "https://www.nuget.org/packages/Microsoft.Windows.CppWinRT/3.0.260520.1",
+      "license": "MIT",
+      "linking": "build-time（cppwinrt 代码生成 + msbuild targets，不进入运行时二进制）",
+      "distribution_terms": "MIT 允许；生成代码随宿主 DLL 分发",
+      "update_channel": "nuget.org（Security Advisory 通道）",
+      "role": "VirtualCameraMediaSource Sample 的 C++/WinRT 投影生成（上游 Sample 依赖）"
+    },
+    {
+      "component": "Microsoft.Windows.ImplementationLibrary (WIL)",
+      "version": "1.0.260126.7（NuGet）",
+      "source": "https://www.nuget.org/packages/Microsoft.Windows.ImplementationLibrary/1.0.260126.7",
+      "license": "MIT",
+      "linking": "static（header-only，编入宿主 DLL）",
+      "distribution_terms": "MIT 允许（保留版权与许可声明）",
+      "update_channel": "nuget.org（Security Advisory 通道）",
+      "role": "上游 Sample 的 wil::com_ptr/unique_ptr 资源管理（SimpleMediaStream M1-T5 补丁沿用同一习惯）"
+    },
+    {
+      "component": "Microsoft.VCRTForwarders.140",
+      "version": "1.1.0（NuGet）",
+      "source": "https://www.nuget.org/packages/Microsoft.VCRTForwarders.140/1.1.0",
+      "license": "MIT",
+      "linking": "static（VCRT 前向转发库，链接进宿主 DLL）",
+      "distribution_terms": "MIT 允许（保留版权与许可声明）",
+      "update_channel": "nuget.org（Security Advisory 通道）",
+      "role": "上游 Sample 的 OS-downlevel CRT 转发（Frame Server 加载兼容）"
     }
   ]
 }

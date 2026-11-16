@@ -62,7 +62,7 @@
 |---|---|---|---|
 | 1. Sample 构建/注册/运行/卸载证据完整 | M0-T2 | G0 | 真机 |
 | 2. `Shutu AI Camera` 被 ≥2 独立应用识别消费 | M0-T3、M1-T6 | G0、G1 | 真机 |
-| 3. Runtime 经实际 IPC 提供视频帧（非进程内 Mock） | M1-T5、M1-T6 | G1 | 真机 |
+| 3. Runtime 经实际 IPC 提供视频帧（非进程内 Mock） | M1-T5（**已完成 2026-11-16**：Frame Server 消费判据 sessions_total=1/delivered=38，run G1-20261115-151457-d414）、M1-T6（应用级呈现与多消费者） | G1 | 真机 |
 | 4. 麦克风被第三方应用识别，且说明桥接 vs 自研驱动 | M2-T3、M2-T6（可选，未授权⇒NOT_RUN 并显式记录） | G2 | 真机 |
 | 5. Session/Clock/Track 协议实现 + 契约测试 | M2-T1 | G2 | CI |
 | 6. AI 关闭时设备继续正常提供媒体 | M1-T8、M3-T9（基线复测） | G1、G3 | 真机 |
