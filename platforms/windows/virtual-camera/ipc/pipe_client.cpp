@@ -12,6 +12,8 @@
 #include <stdlib.h>   // rand_s (OS CSPRNG; needs _CRT_RAND_S above)
 #include <wchar.h>
 
+#include <algorithm>
+
 namespace shutu_ipc {
 
 namespace {
@@ -68,8 +70,39 @@ StageCopy IpcFrameInput::TryCopyLatest(uint8_t* dest, LONG pitch, size_t dest_le
                                        uint16_t want_format, uint32_t width,
                                        uint32_t height, bool* is_new,
                                        DecodedEnvelope* env_out) {
-    return stage_.TryCopyLatest(dest, pitch, dest_len, want_format, width, height,
-                                &last_copied_epoch_, is_new, env_out);
+    const uint64_t t0 = QpcNs();
+    const StageCopy rc =
+        stage_.TryCopyLatest(dest, pitch, dest_len, want_format, width, height,
+                             &last_copied_epoch_, is_new, env_out);
+    // Ring only SUCCESSFUL copies: Empty/mismatch paths are ~zero-cost and
+    // would drag the percentiles away from the frame-delivery span of interest.
+    if (rc == StageCopy::Ok) {
+        RecordCopyNs(QpcNs() - t0);
+    }
+    return rc;
+}
+
+void IpcFrameInput::RecordCopyNs(uint64_t ns) {
+    std::lock_guard<std::mutex> lock(perf_m_);
+    perf_ring_[perf_pos_] = ns;
+    perf_pos_ = (perf_pos_ + 1) % kPerfRing;
+    if (perf_len_ < kPerfRing) {
+        perf_len_ += 1;
+    }
+}
+
+PerfSnapshot IpcFrameInput::copy_perf() const {
+    uint64_t sorted[kPerfRing];
+    size_t n = 0;
+    {
+        std::lock_guard<std::mutex> lock(perf_m_);
+        n = perf_len_;
+        for (size_t i = 0; i < n; ++i) {
+            sorted[i] = perf_ring_[i];
+        }
+    }
+    std::sort(sorted, sorted + n);
+    return MakePerfSnapshot(sorted, n);
 }
 
 Health IpcFrameInput::health() const {

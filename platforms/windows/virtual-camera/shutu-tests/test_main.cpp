@@ -228,6 +228,10 @@ static void RunControlGolden(const std::vector<Vector>& vs) {
 // test_core.cpp -- ClientCore unit tests (handshake/replay/degradation/timers).
 void TestClientCore();
 
+// test_perf.cpp -- M1-T6 perf instrumentation tests (stage split, stress,
+// percentiles, trace gating).
+void TestPerf();
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::printf("usage: %s <golden_dir>\n", argv[0]);
@@ -247,6 +251,7 @@ int main(int argc, char** argv) {
     RunEnvelopeGolden(env_vs);
     RunControlGolden(ctl_vs);
     TestClientCore();
+    TestPerf();
     std::printf("checks=%d failures=%d\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

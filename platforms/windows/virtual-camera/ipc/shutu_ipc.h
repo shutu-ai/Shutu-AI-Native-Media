@@ -268,6 +268,50 @@ struct ClientStats {
     uint64_t identity_checks_denied;  // S3-1 fail-open (OpenProcess denied cross-token)
 };
 
+// ---------------------------------------------------------------------------
+// M1-T6 perf (goal sec 6): media-path latency snapshot
+// ---------------------------------------------------------------------------
+
+// Percentile snapshot over a fixed-capacity latency ring (see IpcFrameInput::
+// copy_perf). Times are NANOSECONDS of the stage TryCopyLatest span as seen
+// by the MF callback (mutex wait + row copy; excludes MF buffer alloc work).
+struct PerfSnapshot {
+    uint64_t count = 0;   // samples currently in the ring
+    double ns_p50 = 0.0;
+    double ns_p95 = 0.0;
+    double ns_p99 = 0.0;
+    uint64_t ns_max = 0;
+};
+
+// Nearest-rank percentile over a SORTED-ascending ns array. q in [0,1].
+inline double SortedNsPercentile(const uint64_t* sorted, size_t n, double q) {
+    if (n == 0) {
+        return 0.0;
+    }
+    if (q < 0.0) {
+        q = 0.0;
+    }
+    if (q > 1.0) {
+        q = 1.0;
+    }
+    size_t idx = (size_t)(q * (double)(n - 1) + 0.5);
+    if (idx >= n) {
+        idx = n - 1;
+    }
+    return (double)sorted[idx];
+}
+
+// Build a snapshot from a SORTED-ascending ns array.
+inline PerfSnapshot MakePerfSnapshot(const uint64_t* sorted, size_t n) {
+    PerfSnapshot p;
+    p.count = n;
+    p.ns_p50 = SortedNsPercentile(sorted, n, 0.50);
+    p.ns_p95 = SortedNsPercentile(sorted, n, 0.95);
+    p.ns_p99 = SortedNsPercentile(sorted, n, 0.99);
+    p.ns_max = (n > 0) ? sorted[n - 1] : 0;
+    return p;
+}
+
 }  // namespace shutu_ipc
 
 #endif  // SHUTU_IPC_H

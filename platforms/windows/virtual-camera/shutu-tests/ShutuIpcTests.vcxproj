@@ -74,6 +74,7 @@
   <ItemGroup>
     <ClCompile Include="test_main.cpp" />
     <ClCompile Include="test_core.cpp" />
+    <ClCompile Include="test_perf.cpp" />
     <ClCompile Include="..\ipc\envelope_codec.cpp" />
     <ClCompile Include="..\ipc\control_codec.cpp" />
     <ClCompile Include="..\ipc\client_core.cpp" />
@@ -84,6 +85,7 @@
     <ClInclude Include="..\ipc\client_core.h" />
     <ClInclude Include="..\ipc\frame_stage.h" />
     <ClInclude Include="..\ipc\pipe_client.h" />
+    <ClInclude Include="..\ipc\shutu_trace.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

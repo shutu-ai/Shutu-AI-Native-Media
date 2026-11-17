@@ -26,6 +26,7 @@
 
 #include "shutu_ipc.h"
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -40,11 +41,35 @@ enum class StageCopy : int {
     DestTooSmall = 4,   // MF buffer cannot hold the frame at its pitch
 };
 
+// M1-T6 perf (goal sec 6): stage split of the callback cost. Wait = mutex
+// acquire; copy = row memcpy span (Ok attempts only); publish = the producer's
+// staged memcpy. All atomics (relaxed): counters only, no ordering semantics.
+struct StagePerf {
+    uint64_t wait_ns_total = 0;
+    uint64_t wait_ns_max = 0;
+    uint64_t wait_count = 0;
+    uint64_t copy_ns_total = 0;
+    uint64_t copy_ns_max = 0;
+    uint64_t copy_count = 0;
+    uint64_t publish_ns_total = 0;
+    uint64_t publish_ns_max = 0;
+    uint64_t publish_count = 0;
+};
+
+inline uint64_t QpcNs() {
+    LARGE_INTEGER f{}, c{};
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return static_cast<uint64_t>(c.QuadPart) * 1000000000ULL /
+           static_cast<uint64_t>(f.QuadPart);
+}
+
 class FrameStage {
 public:
     // Publisher (client thread). Copies payload into the slot.
     void Publish(const DecodedEnvelope& env, const uint8_t* payload,
                  uint32_t len, uint64_t now_ms) {
+        const uint64_t t0 = QpcNs();
         std::lock_guard<std::mutex> lock(m_);
         if (pixels_.size() < len) {
             pixels_.resize(len);
@@ -54,11 +79,27 @@ public:
         bytes_ = len;
         published_ms_ = now_ms;
         publish_epoch_ += 1;
+        RecordNs(publish_ns_total_, publish_ns_max_, publish_count_,
+                 QpcNs() - t0);
     }
 
     uint64_t publish_epoch() const {
         std::lock_guard<std::mutex> lock(m_);
         return publish_epoch_;
+    }
+
+    StagePerf perf() const {
+        StagePerf p;
+        p.wait_ns_total = wait_ns_total_.load(std::memory_order_relaxed);
+        p.wait_ns_max = wait_ns_max_.load(std::memory_order_relaxed);
+        p.wait_count = wait_count_.load(std::memory_order_relaxed);
+        p.copy_ns_total = copy_ns_total_.load(std::memory_order_relaxed);
+        p.copy_ns_max = copy_ns_max_.load(std::memory_order_relaxed);
+        p.copy_count = copy_count_.load(std::memory_order_relaxed);
+        p.publish_ns_total = publish_ns_total_.load(std::memory_order_relaxed);
+        p.publish_ns_max = publish_ns_max_.load(std::memory_order_relaxed);
+        p.publish_count = publish_count_.load(std::memory_order_relaxed);
+        return p;
     }
 
     // Consumer (MF callback). `dest`/`pitch` come from IMF2DBuffer2
@@ -70,7 +111,9 @@ public:
                             uint16_t want_format, uint32_t width, uint32_t height,
                             uint64_t* last_copied_epoch, bool* is_new,
                             DecodedEnvelope* env_out) {
+        const uint64_t tw0 = QpcNs();
         std::lock_guard<std::mutex> lock(m_);
+        RecordNs(wait_ns_total_, wait_ns_max_, wait_count_, QpcNs() - tw0);
         if (bytes_ == 0) {
             return StageCopy::Empty;
         }
@@ -83,6 +126,7 @@ public:
         const uint32_t h = env_.height;
         const uint32_t w = env_.width;
         const uint64_t pitch_u = (uint64_t)(pitch < 0 ? -pitch : pitch);
+        const uint64_t tc0 = QpcNs();
         // Row copies never cross planes' bounds; compute the destination span
         // the MF layout requires and refuse anything smaller.
         if (env_.pixel_format == kPixelFormatNv12) {
@@ -103,6 +147,7 @@ public:
             const uint8_t* src = pixels_.data() + env_.planes[0].offset;
             CopyRows(dest, pitch_u, src, env_.planes[0].stride, w * 4, h);
         }
+        RecordNs(copy_ns_total_, copy_ns_max_, copy_count_, QpcNs() - tc0);
         *is_new = (publish_epoch_ != *last_copied_epoch);
         *last_copied_epoch = publish_epoch_;
         if (env_out != nullptr) {
@@ -112,6 +157,17 @@ public:
     }
 
 private:
+    static void RecordNs(std::atomic<uint64_t>& total,
+                         std::atomic<uint64_t>& maxv,
+                         std::atomic<uint64_t>& count, uint64_t dt) {
+        total.fetch_add(dt, std::memory_order_relaxed);
+        uint64_t prev = maxv.load(std::memory_order_relaxed);
+        while (dt > prev &&
+               !maxv.compare_exchange_weak(prev, dt, std::memory_order_relaxed)) {
+        }
+        count.fetch_add(1, std::memory_order_relaxed);
+    }
+
     static void CopyRows(uint8_t* dst, uint64_t dst_pitch, const uint8_t* src,
                          uint32_t src_stride, uint32_t row_bytes, uint32_t rows) {
         for (uint32_t r = 0; r < rows; ++r) {
@@ -127,6 +183,15 @@ private:
     uint32_t bytes_ = 0;
     uint64_t published_ms_ = 0;
     uint64_t publish_epoch_ = 0;
+    std::atomic<uint64_t> wait_ns_total_{0};
+    std::atomic<uint64_t> wait_ns_max_{0};
+    std::atomic<uint64_t> wait_count_{0};
+    std::atomic<uint64_t> copy_ns_total_{0};
+    std::atomic<uint64_t> copy_ns_max_{0};
+    std::atomic<uint64_t> copy_count_{0};
+    std::atomic<uint64_t> publish_ns_total_{0};
+    std::atomic<uint64_t> publish_ns_max_{0};
+    std::atomic<uint64_t> publish_count_{0};
 };
 
 }  // namespace shutu_ipc

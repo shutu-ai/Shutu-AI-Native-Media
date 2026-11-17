@@ -16,6 +16,9 @@
 
 #include <windows.h>
 
+#include <cstddef>
+#include <mutex>
+
 #include "client_core.h"
 #include "frame_stage.h"
 
@@ -41,6 +44,12 @@ public:
 
     Health health() const;
     ClientStats stats() const;
+    // M1-T6 (goal sec 6): percentile snapshot over the last kPerfRing SUCCESSFUL
+    // stage copies (ns spans, callback-side view). Cumulative across reconnects;
+    // read any time (short mutex hold) or after Stop().
+    PerfSnapshot copy_perf() const;
+    // M1-T6: wait/copy/publish split from the stage slot (totals + maxes).
+    StagePerf stage_perf() const { return stage_.perf(); }
     const wchar_t* pipe_name() const { return cfg_.pipe_full_name; }
 
     // Media-path accounting (called from RequestSample on the MF thread).
@@ -74,6 +83,17 @@ private:
     volatile LONG64 budget_violations_ = 0;
     // S3-1 fail-open telemetry: OpenProcess denied across token boundaries.
     volatile LONG64 identity_checks_denied_ = 0;
+
+    // M1-T6 perf ring: last kPerfRing successful TryCopyLatest spans (ns).
+    // Written on the MF callback thread, read by copy_perf(); the dedicated
+    // mutex is held for one slot store/read (microseconds, bounded -- same
+    // discipline as the stage slot).
+    static constexpr size_t kPerfRing = 1024;
+    mutable std::mutex perf_m_;
+    uint64_t perf_ring_[kPerfRing] = {};
+    size_t perf_pos_ = 0;   // next write slot (wraps)
+    size_t perf_len_ = 0;   // valid samples (caps at kPerfRing)
+    void RecordCopyNs(uint64_t ns);
 };
 
 // Pipe full-name normalization (client.rs full_pipe_name mirror): accept bare

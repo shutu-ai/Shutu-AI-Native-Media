@@ -14,6 +14,18 @@
 //   there) when the service-profile path cannot be opened;
 // - mirror every line to OutputDebugStringA (free, no filesystem dependency).
 // Open failure = silently disabled (diagnostics must never break the client).
+//
+// M1-T6 conditioning (goal sec 8): trace is OFF BY DEFAULT. Normal runs write
+// nothing (no files, no debug output) -- verified by the trace-off test and by
+// the real-machine run. Enabled = EITHER:
+//   - environment variable SHUTU_VCAM_TRACE=1 (developer path; user-session
+//     processes only -- svchost-hosted Frame Server cannot see user env vars), OR
+//   - marker file C:\ProgramData\Shutu\trace.enabled (operator path; any
+//     account can be granted read on it; create BEFORE starting the traced
+//     process -- the probe result is cached per process at first use via
+//     InitOnceExecuteOnce, so removing the marker does not stop an already
+//     running instance until it restarts).
+// IsEnabled() exists for code that wants to skip building trace-only payloads.
 
 #ifndef SHUTU_TRACE_H
 #define SHUTU_TRACE_H
@@ -23,6 +35,40 @@
 #include <windows.h>
 
 namespace shutu_trace {
+
+// Uncached probe (test seam; IsEnabled caches this once per process).
+inline BOOL ProbeNow() {
+    char buf[8] = {};
+    const DWORD n =
+        GetEnvironmentVariableA("SHUTU_VCAM_TRACE", buf, sizeof(buf));
+    if (n > 0 && n < sizeof(buf) && buf[0] == '1') {
+        return TRUE;
+    }
+    const DWORD attr =
+        GetFileAttributesA("C:\\ProgramData\\Shutu\\trace.enabled");
+    return (attr != INVALID_FILE_ATTRIBUTES) ? TRUE : FALSE;
+}
+
+// One-shot probe (process-lifetime cache): env var wins, then marker file.
+// Signature must match PINIT_ONCE_FN exactly (BOOL WINAPI).
+inline BOOL CALLBACK ProbeOnce(PINIT_ONCE /*init_once*/, PVOID /*param*/,
+                               PVOID* context) {
+    const BOOL on = ProbeNow();
+    if (context != nullptr) {
+        *context = on ? (PVOID)(uintptr_t)1 : nullptr;
+    }
+    return TRUE;
+}
+
+// Cached process-lifetime trace gate. Cheap after first call.
+inline BOOL IsEnabled() {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    PVOID result = nullptr;
+    if (!InitOnceExecuteOnce(&once, &ProbeOnce, nullptr, &result)) {
+        return FALSE;  // init failed => fail closed (stay silent)
+    }
+    return result != nullptr;
+}
 
 inline void EmitLine(const char* line) {
     OutputDebugStringA(line);
@@ -48,6 +94,9 @@ inline void EmitLine(const char* line) {
 }
 
 inline void Write(const char* fmt, ...) {
+    if (!IsEnabled()) {
+        return;  // default-OFF (goal sec 8): no writes, no debug output
+    }
     char line[512];
     SYSTEMTIME st;
     GetLocalTime(&st);
