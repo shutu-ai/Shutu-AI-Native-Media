@@ -1,4 +1,4 @@
-# DIFF_NOTES.md — 上游 Windows-Camera Sample 修改清单（M1-T5）
+# DIFF_NOTES.md — 上游 Windows-Camera Sample 修改清单（M1-T5 + M1-T6）
 
 > vendored 基线：`third_party/Windows-Camera` @ commit
 > `626f8b19c5f367602f2e89c6b314573d3776c9df`（2026-09-21，MIT）。
@@ -6,6 +6,11 @@
 > **权威语义清单**（AGENTS §4：Track A/上游差异逐条记录）。
 > 内容级变更量（`git diff --ignore-all-space`）：>3 文件 +190/-1（真机排障迭代后：时域锚定修复 + 诊断 trace + D1 样本数；语义以本清单为准，2026-11-16 更新）。
 > 原始 diff 含少量块级空白/缩进归一（补丁应用所致），语义变更以本清单为准。
+>
+> **M1-T6 追加（2026-11-17，run G1-20261116-155907-4428）**：版本化补丁改为两条按序应用
+> （`0001-m1t5` + `0002-m1t6-720p-perf-trace`，190 行）；预期哈希表升级为 M1-T6 最终态；
+> apply 脚本幂等判定改为**内容优先**（vendored 克隆可合法停在本地 patch-state 分支）。
+> M1-T6 差异见 §7。
 
 ## 1. SimpleMediaStream.h（+12 语义行）
 
@@ -47,10 +52,35 @@
 
 ## 4. 明确不做（与上游保持一致）
 
-- 不改 Sample 的媒体类型协商（640×480@30 NV12/RGB32 硬编码保留——M1-T6 协商范围）。
+- （M1-T6 已扩展，见 §7-1）媒体类型协商：M1-T5 保留上游 640×480@30；M1-T6 以 §7-1 的受控清单替换。
 - 不改 COM 注册/激活 dllmain/AugmentedMediaSource* /HWMediaSource*。
 - 不引入新第三方依赖进 Sample（ipc/ 目录仅 Win32 + C++17 STL）。
 - 不动 `--sddl`/DACL 相关（客户端零 ACL 变更；服务端授权属部署项）。
+
+## 7. M1-T6 追加差异（patch 0002-m1t6-720p-perf-trace，2026-11-17）
+
+### 7-1. SimpleMediaStream.cpp/.h — 720p 真实协商 + 回调性能面（goal §2/§6）
+
+| # | 位置 | 变更 | 语义 |
+|---|------|------|------|
+| T1 | Initialize | 媒体类型 2→4，统一 `makeVideoType(cols,rows,subtype)` 构建：**[0]=NV12 1280×720（栈默认择型）**、[1]=NV12 640×480、[2]=RGB32 640×480、[3]=NV12 640×360（格式切换场景），全部 30fps 渐进 | goal §2「720p 真实协商」；640×360 供 §7 格式切换实测；占位生成器几何参数化无需改动（已核对 SimpleFrameGenerator 全文） |
+| T2 | SimpleMediaStream.h | 新增 `m_perfReqNsTotal/m_perfReqNsMax/m_perfReqCount`（RequestSample 成功路径耗时累计；MF 回调线程写、m_Lock 保护） | goal §6「RequestSample duration」 |
+| T3 | RequestSample | 入口 QPC 锚 + 尾部成功路径计时导出（全回调跨度：分配+Lock2D+拷贝+出队前全部） | goal §6 回调预算审计的数据源 |
+| T4 | RequestSample | seq%300 采样 `audit:` trace：`sample_time_100ns`（MFGetSystemTime）vs `dev_ts_100ns`（生产者 PTS/100）vs `handoff_us` | goal §6「SetSampleTime vs FrameEnvelope PTS 时基审计」——两者同为 QPC 派生域，差值=生产者→相机栈交接时延 |
+| T5 | StopInternal | `perf:` 汇总 trace（Stop 前、join 前读取）：req avg/max/n + 拷贝环 p50/p95/p99/max + stage wait/copy/pub avg/max + budget_viol/ph/redeliv | goal §6；trace 门控（§7-3）默认关闭，测量 run 显式开启 |
+
+### 7-2. ipc/ 基建（主仓库文件，非上游 diff）
+
+- `frame_stage.h`：新增 `StagePerf`（wait/copy/publish 各 total/max/count，全 atomic relaxed）+ `QpcNs()`；Publish/TryCopyLatest 计时插桩（wait 含所有返回路径，copy 仅 Ok）。回调预算审计「mutex wait + copy time」的直接数据源。
+- `shutu_ipc.h`：新增 `PerfSnapshot` + `SortedNsPercentile`（近邻秩）/`MakePerfSnapshot`。
+- `pipe_client.h/.cpp`：IpcFrameInput 新增 1024 槽拷贝环（仅 Ok 计入）→ `copy_perf()`；`stage_perf()` 透传。
+- `shutu_trace.h`：**默认关闭**（goal §8）；开启 = `SHUTU_VCAM_TRACE=1` 或 `C:\ProgramData\Shutu\trace.enabled` 标记文件（svchost 不可见用户 env 的运维路径）；InitOnceExecuteOnce 进程级缓存（标记须在进程启动前放置）；`ProbeNow()` 无缓存探针供测试。
+- `shutu-tests/test_perf.cpp`（新）：StagePerf 计数、1024 并发 stress（720p 发布×300 vs 消费者连拷——**实测回调侧最大等待 0.7–1.8ms ≪ 10ms 预算**）、分位数精确锚、trace 门控语义、IpcFrameInput 环空态。
+- `shutu-integ/integ_main.cpp`：轮询环加 NV12 拷贝排水（`--copy-w/--copy-h`，默认 640×480）→ JSON 导出 copy p50/p95/p99/max + stage 拆分（通道级真管道数据）。
+
+### 7-3. 诊断条件化语义（goal §8）
+
+正常 run（无 env、无标记）零写入零调试输出——由 test_perf 的门控断言 + 真机 §8 场景验证。测量场景（§6 性能窗）须先放标记文件再启动 Frame Server/宿主，用后删除（§9 残留清单含此项）。
 
 ## 5. 构建/复现
 

@@ -1,0 +1,526 @@
+diff --git a/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp b/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp
+index 081168c..9760291 100644
+--- a/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp
++++ b/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp
+@@ -4,6 +4,11 @@
+ 
+ #include "pch.h"
+ 
++// Shutu M1-T5: IPC frame input (Device Bridge Named Pipe read end).
++#include "client_core.h"
++
++#include "shutu_trace.h"  // M1-T5 diagnostics (hardened tracer, attempt-9)
++
+ #define NUM_IMAGE_ROWS 480
+ #define NUM_IMAGE_COLS 640
+ #define BYTES_PER_PIXEL 4
+@@ -208,14 +213,108 @@ namespace winrt::WindowsSample::implementation
+             &pitch,
+             &bufferStart,
+             &bufferLength));
+-        
+ 
+-        RETURN_IF_FAILED(m_spFrameGenerator->CreateFrame(pbuf, bufferLength, pitch, m_rgbMask));
++        // ==== Shutu M1-T5: IPC frame path (Device Bridge channel) ====
++        // Budget discipline (task field 5-4, hard budget = m_ipcBudgetMs):
++        //   - No waits in this callback by construction: TryCopyLatest only
++        //     takes the stage mutex (held <= one payload memcpy) and does
++        //     arithmetic + row copies. No pipe/event/sleep waits.
++        //   - Measured copy time over budget => count violation + serve the
++        //     placeholder path for a 1s cooldown (circuit breaker).
++        bool ipcCopied = false;
++        LONGLONG ipcDuration100ns = 333333;   // fallback = upstream frame period
++        ULONGLONG ipcDeviceTimestamp100ns = 0;
++        if (m_spIpcInput != nullptr && m_ipcWantFormat != 0 &&
++            m_streamState == MF_STREAM_STATE_RUNNING)
++        {
++            const ULONGLONG nowTick = GetTickCount64();
++            bool budgetOpen = nowTick >= m_ipcBudgetBlockedUntil;
++            if (budgetOpen)
++            {
++                shutu_ipc::DecodedEnvelope envMeta{};
++                bool isNew = false;
++                LARGE_INTEGER t0{}, t1{};
++                QueryPerformanceCounter(&t0);
++                const shutu_ipc::StageCopy copyResult = m_spIpcInput->TryCopyLatest(
++                    pbuf, pitch, bufferLength, m_ipcWantFormat, m_ipcWidth,
++                    m_ipcHeight, &isNew, &envMeta);
++                QueryPerformanceCounter(&t1);
++                if (copyResult == shutu_ipc::StageCopy::Ok)
++                {
++                    LARGE_INTEGER qpf{};
++                    QueryPerformanceFrequency(&qpf);
++                    const LONGLONG elapsed100ns = (t1.QuadPart - t0.QuadPart) * 1000000LL / qpf.QuadPart;
++                    if (elapsed100ns > (LONGLONG)m_ipcBudgetMs * 10000LL)
++                    {
++                        m_spIpcInput->CountBudgetViolation();
++                        m_ipcBudgetBlockedUntil = nowTick + 1000;  // 1s cooldown
++                        DEBUG_MSG(L"Shutu IPC: copy budget exceeded (%lld us)", elapsed100ns / 10);
++                    }
++                    else
++                    {
++                        ipcCopied = true;
++                        if (envMeta.duration_ns > 0)
++                        {
++                            ipcDuration100ns = (LONGLONG)(envMeta.duration_ns / 100);
++                        }
++                        // Producer PTS passthrough (envelope ns -> 100ns QPC units).
++                        ipcDeviceTimestamp100ns = envMeta.pts_ns / 100;
++                        if (!isNew)
++                        {
++                            m_spIpcInput->CountRedelivery();
++                        }
++                        if (envMeta.seq % 100 == 0)
++                        {
++                            shutu_trace::Write("stream: ipc frame seq=%llu copied",
++                                               (unsigned long long)envMeta.seq);
++                        }
++                    }
++                }
++                else if (copyResult == shutu_ipc::StageCopy::Empty)
++                {
++                    // Producer absent/slow: placeholder (upstream generator).
++                    m_spIpcInput->CountPlaceholder();
++                }
++                else
++                {
++                    // Format/size mismatch or dest too small: placeholder +
++                    // placeholder counter (counted as a format/geometry
++                    // disagreement; full negotiation is M1-T6 scope).
++                    m_spIpcInput->CountPlaceholder();
++                    DEBUG_MSG(L"Shutu IPC: stage copy rejected (%d)", (int)copyResult);
++                }
++            }
++            else
++            {
++                m_spIpcInput->CountPlaceholder();
++            }
++        }
++
++        if (!ipcCopied)
++        {
++            // Placeholder path (upstream synthetic test card). Also the
++            // degraded/disconnected presentation: static pattern while the
++            // device health flag reports Degraded.
++            static uint32_t s_placeholderTick = 0;  // diagnostics sampling only
++            if (m_spIpcInput != nullptr && ++s_placeholderTick % 200 == 1)
++            {
++                shutu_trace::Write("stream: placeholder tick #%u want=%u",
++                                   s_placeholderTick, m_ipcWantFormat);
++            }
++            RETURN_IF_FAILED(m_spFrameGenerator->CreateFrame(pbuf, bufferLength, pitch, m_rgbMask));
++        }
++        // ==== end Shutu M1-T5 ====
+         //RETURN_IF_FAILED(WriteSampleData(pbuf, bufferLength, pitch, NUM_IMAGE_COLS, NUM_IMAGE_ROWS));
+         RETURN_IF_FAILED(buffer2D->Unlock2D());
+ 
+         RETURN_IF_FAILED(sample->SetSampleTime(MFGetSystemTime()));
+-        RETURN_IF_FAILED(sample->SetSampleDuration(333333));
++        RETURN_IF_FAILED(sample->SetSampleDuration(ipcDuration100ns));
++        // Shutu M1-T5: preserve producer PTS through the pipeline (standard
++        // camera-stack attribute; 100ns QPC units).
++        if (ipcCopied)
++        {
++            (void)sample->SetUINT64(MFSampleExtension_DeviceTimestamp, ipcDeviceTimestamp100ns);
++        }
+         if (pToken != nullptr)
+         {
+             RETURN_IF_FAILED(sample->SetUnknown(MFSampleExtension_Token, pToken));
+@@ -235,18 +334,18 @@ namespace winrt::WindowsSample::implementation
+         winrt::slim_lock_guard lock(m_Lock);
+         RETURN_IF_FAILED(_CheckShutdownRequiresLock());
+ 
+-        if (m_streamState == state)
+-        {
+-            return S_OK;
++        if (m_streamState == state)
++        {
++            return S_OK;
+         }
+ 
+         switch (state)
+         {
+         case MF_STREAM_STATE_PAUSED:
+-            if (m_streamState != MF_STREAM_STATE_RUNNING)
+-            {
+-                return MF_E_INVALID_STATE_TRANSITION;
+-            }
++            if (m_streamState != MF_STREAM_STATE_RUNNING)
++            {
++                return MF_E_INVALID_STATE_TRANSITION;
++            }
+             m_streamState = MF_STREAM_STATE_PAUSED;
+             break;
+ 
+@@ -288,14 +387,14 @@ namespace winrt::WindowsSample::implementation
+         // Set stream seleted state to true, and update current mediatype.
+         winrt::slim_lock_guard lock(m_Lock);
+ 
+-        RETURN_HR_IF_NULL(E_INVALIDARG, pMediaType);
++        RETURN_HR_IF_NULL(E_INVALIDARG, pMediaType);
+         if (m_spMediaType == nullptr)
+         {
+             m_spMediaType = pMediaType;
+         }
+         m_bSelected = true;
+ 
+-        // Change Stream state to running.
++        // Change Stream state to running.
+         RETURN_IF_FAILED(StartInternal(true, pMediaType));
+ 
+         return S_OK;
+@@ -306,8 +405,8 @@ namespace winrt::WindowsSample::implementation
+     {
+         winrt::slim_lock_guard lock(m_Lock);
+ 
+-        RETURN_IF_FAILED(_CheckShutdownRequiresLock());
+-
++        RETURN_IF_FAILED(_CheckShutdownRequiresLock());
++
+         m_bSelected = false;
+ 
+         RETURN_IF_FAILED(StopInternal(bSendEvent));
+@@ -321,6 +420,9 @@ namespace winrt::WindowsSample::implementation
+         m_bIsShutdown = true;
+         m_parent.reset();
+ 
++        // Shutu M1-T5: tear down the IPC input last (Stop + join inside).
++        m_spIpcInput.reset();
++
+         if (m_spEventQueue != nullptr)
+         {
+             m_spEventQueue->Shutdown();
+@@ -397,73 +499,135 @@ namespace winrt::WindowsSample::implementation
+         return S_OK;
+     }
+ 
+-    _Requires_lock_held_(m_Lock)
+-    HRESULT SimpleMediaStream::StartInternal(bool bSendEvent, IMFMediaType* pNewMediaType)
+-    {
+-        BOOL bMatch = FALSE;
+-        if (m_spMediaType && pNewMediaType)
+-        {
+-            (void)m_spMediaType->Compare(pNewMediaType, MF_ATTRIBUTES_MATCH_ALL_ITEMS, &bMatch);
+-
+-            if (!bMatch)
+-            {
+-                // update media type
+-                m_spMediaType = pNewMediaType;
+-            }
+-        }
+-
+-        if ((m_streamState != MF_STREAM_STATE_RUNNING) || !bMatch)
+-        {
+-            // Create the allocator if one doesn't exist
+-            if (m_allocatorUsage == MFSampleAllocatorUsage_UsesProvidedAllocator)
+-            {
+-                RETURN_HR_IF_NULL_MSG(E_POINTER, m_spSampleAllocator, "Sample allocator is not set");
+-            }
+-            else
+-            {
+-                RETURN_IF_FAILED(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&m_spSampleAllocator)));
+-            }
+-
+-            UINT32 width, height;
+-            GUID subType;
+-            RETURN_IF_FAILED(m_spMediaType->GetGUID(MF_MT_SUBTYPE, &subType));
+-            MFGetAttributeSize(m_spMediaType.get(), MF_MT_FRAME_SIZE, &width, &height);
+-
+-            DEBUG_MSG(L"Initialize sample allocator for mediatype: %s, %dx%d ", winrt::to_hstring(subType).data(), width, height);
+-            RETURN_IF_FAILED(m_spSampleAllocator->InitializeSampleAllocator(10, m_spMediaType.get()));
+-            if (m_spFrameGenerator == nullptr)
+-            {
+-                m_spFrameGenerator = wil::make_unique_nothrow<SimpleFrameGenerator>();
+-                RETURN_IF_NULL_ALLOC_MSG(m_spFrameGenerator, "Fail to create SimpleFrameGenerator");
+-            }
+-            RETURN_IF_FAILED(m_spFrameGenerator->Initialize(m_spMediaType.get()));
+-        }
+-
+-        if (bSendEvent)
+-        {
+-            // Post MEStreamStarted event to signal stream has started 
+-            RETURN_IF_FAILED(m_spEventQueue->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, nullptr));
+-        }
+-
+-        // Set stream state
+-        m_streamState = MF_STREAM_STATE_RUNNING;
+-
+-        return S_OK;
+-    }
+-
+-    _Requires_lock_held_(m_Lock)
+-    HRESULT SimpleMediaStream::StopInternal(bool bSendEvent)
+-    {
+-        // Set stream state
+-        m_streamState = MF_STREAM_STATE_STOPPED;
+-
+-        // NOTE: if implementation has sampleRequestQueue or sampleQueue, it must flush the queue on stopped.
+-        if (bSendEvent)
+-        {
+-            // Post MEStreamStopped event to signal stream has stopped
+-            RETURN_IF_FAILED(m_spEventQueue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr));
+-        }
+-
+-        return S_OK;
++    _Requires_lock_held_(m_Lock)
++    HRESULT SimpleMediaStream::StartInternal(bool bSendEvent, IMFMediaType* pNewMediaType)
++    {
++        BOOL bMatch = FALSE;
++        if (m_spMediaType && pNewMediaType)
++        {
++            (void)m_spMediaType->Compare(pNewMediaType, MF_ATTRIBUTES_MATCH_ALL_ITEMS, &bMatch);
++
++            if (!bMatch)
++            {
++                // update media type
++                m_spMediaType = pNewMediaType;
++            }
++        }
++
++        if ((m_streamState != MF_STREAM_STATE_RUNNING) || !bMatch)
++        {
++            // Create the allocator if one doesn't exist
++            if (m_allocatorUsage == MFSampleAllocatorUsage_UsesProvidedAllocator)
++            {
++                RETURN_HR_IF_NULL_MSG(E_POINTER, m_spSampleAllocator, "Sample allocator is not set");
++            }
++            else
++            {
++                RETURN_IF_FAILED(MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&m_spSampleAllocator)));
++            }
++
++            UINT32 width, height;
++            GUID subType;
++            RETURN_IF_FAILED(m_spMediaType->GetGUID(MF_MT_SUBTYPE, &subType));
++            MFGetAttributeSize(m_spMediaType.get(), MF_MT_FRAME_SIZE, &width, &height);
++
++            DEBUG_MSG(L"Initialize sample allocator for mediatype: %s, %dx%d ", winrt::to_hstring(subType).data(), width, height);
++            RETURN_IF_FAILED(m_spSampleAllocator->InitializeSampleAllocator(10, m_spMediaType.get()));
++            if (m_spFrameGenerator == nullptr)
++            {
++                m_spFrameGenerator = wil::make_unique_nothrow<SimpleFrameGenerator>();
++                RETURN_IF_NULL_ALLOC_MSG(m_spFrameGenerator, "Fail to create SimpleFrameGenerator");
++            }
++            RETURN_IF_FAILED(m_spFrameGenerator->Initialize(m_spMediaType.get()));
++
++            // Shutu M1-T5: snapshot media-type expectations for the IPC input
++            // (no conversion in M1-T5 -- envelope must match the negotiated
++            // media type exactly; mismatch serves the placeholder path).
++            m_ipcWidth = width;
++            m_ipcHeight = height;
++            m_ipcWantFormat = 0;
++            if (subType == MFVideoFormat_NV12)
++            {
++                m_ipcWantFormat = shutu_ipc::kPixelFormatNv12;
++            }
++            else if (subType == MFVideoFormat_RGB32)
++            {
++                m_ipcWantFormat = shutu_ipc::kPixelFormatBgra;
++            }
++            // M1-T5 diagnostics: prove the gate decision inside Frame Server.
++            shutu_trace::Write("stream: StartInternal w=%u h=%u want=%u running=%d",
++                               width, height, m_ipcWantFormat,
++                               (int)(m_streamState == MF_STREAM_STATE_RUNNING));
++            if (m_ipcWantFormat != 0 && m_spIpcInput == nullptr)
++            {
++                // Pipe name: env override (test host) -> deterministic default.
++                // (svchost-hosted production uses the default; the env var is
++                // not visible across the session boundary by design.)
++                DWORD n = GetEnvironmentVariableW(L"SHUTU_VCAM_PIPE", m_ipcPipeName, 128);
++                if (n <= 0 || n >= 128 ||
++                    !shutu_ipc::NormalizePipeName(m_ipcPipeName, m_ipcPipeName, 128))
++                {
++                    (void)shutu_ipc::NormalizePipeName(L"shutu-vcam-frame-v1", m_ipcPipeName, 128);
++                }
++                n = GetEnvironmentVariableW(L"SHUTU_VCAM_SERVER_IMAGE",
++                                            m_ipcServerImage, 64);
++                if (n <= 0 || n >= 64)
++                {
++                    wcscpy_s(m_ipcServerImage, L"pipe-server.exe");
++                }
++                shutu_ipc::ClientConfig cfg;
++                shutu_ipc::DefaultConfig(m_ipcPipeName, m_ipcServerImage, &cfg);
++                m_spIpcInput = wil::make_unique_nothrow<shutu_ipc::IpcFrameInput>(cfg);
++                RETURN_IF_NULL_ALLOC_MSG(m_spIpcInput, "Fail to create IpcFrameInput");
++            }
++            if (m_spIpcInput != nullptr)
++            {
++                const bool started = m_spIpcInput->Start();  // idempotent; reconnect loop inside
++                shutu_trace::Write("stream: ipc Start()=%d", (int)started);
++            }
++        }
++
++        if (bSendEvent)
++        {
++            // Post MEStreamStarted event to signal stream has started 
++            RETURN_IF_FAILED(m_spEventQueue->QueueEventParamVar(MEStreamStarted, GUID_NULL, S_OK, nullptr));
++        }
++
++        // Set stream state
++        m_streamState = MF_STREAM_STATE_RUNNING;
++
++        return S_OK;
++    }
++
++    _Requires_lock_held_(m_Lock)
++    HRESULT SimpleMediaStream::StopInternal(bool bSendEvent)
++    {
++        // Set stream state
++        m_streamState = MF_STREAM_STATE_STOPPED;
++
++        // Shutu M1-T5: stop the IPC client thread with the stream (bounded
++        // join; restart via StartInternal).
++        if (m_spIpcInput != nullptr)
++        {
++            const shutu_ipc::ClientStats st = m_spIpcInput->stats();
++            shutu_trace::Write(
++                "stream: StopInternal delivered=%llu ph=%llu recon=%llu corrupt=%llu invalid=%llu denied=%llu",
++                (unsigned long long)st.delivered_total,
++                (unsigned long long)st.placeholders_served,
++                (unsigned long long)st.reconnects,
++                (unsigned long long)st.corrupt_total,
++                (unsigned long long)st.invalid_total,
++                (unsigned long long)st.identity_checks_denied);
++            m_spIpcInput->Stop();
++        }
++
++        // NOTE: if implementation has sampleRequestQueue or sampleQueue, it must flush the queue on stopped.
++        if (bSendEvent)
++        {
++            // Post MEStreamStopped event to signal stream has stopped
++            RETURN_IF_FAILED(m_spEventQueue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr));
++        }
++
++        return S_OK;
+     }
+-}
++}
+diff --git a/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h b/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h
+index 6d6d665..971fc84 100644
+--- a/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h
++++ b/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h
+@@ -7,6 +7,8 @@
+ 
+ #include "SimpleMediaSource.h"
+ #include "VirtualCameraMediaSource.h"
++// Shutu M1-T5: IPC frame input (Device Bridge read end).
++#include "pipe_client.h"
+ 
+ namespace winrt::WindowsSample::implementation
+ {
+@@ -32,7 +34,7 @@ namespace winrt::WindowsSample::implementation
+ 
+         // Non-interface methods.
+         HRESULT Initialize(_In_ SimpleMediaSource* pSource, _In_ DWORD streamId, _In_ MFSampleAllocatorUsage allocatorUsage);
+-        HRESULT Start(_In_ IMFMediaType* pMediaType);
++        HRESULT Start(_In_ IMFMediaType* pMediaType);
+         HRESULT Stop(_In_ bool fSendEvent);
+         HRESULT Shutdown();
+         HRESULT SetSampleAllocator(_In_ IMFVideoSampleAllocator* pAllocator);
+@@ -49,7 +51,7 @@ namespace winrt::WindowsSample::implementation
+         _Requires_lock_held_(m_Lock) HRESULT _SetStreamAttributes(IMFAttributes* pAttributeStore);
+         _Requires_lock_held_(m_Lock) HRESULT _SetStreamDescriptorAttributes(IMFAttributes* pAttributeStore);
+ 
+-        _Requires_lock_held_(m_Lock) HRESULT StartInternal(bool bSendEvent, IMFMediaType* pNewMediaType);
++        _Requires_lock_held_(m_Lock) HRESULT StartInternal(bool bSendEvent, IMFMediaType* pNewMediaType);
+         _Requires_lock_held_(m_Lock) HRESULT StopInternal(bool bSendEvent);
+ 
+         winrt::slim_mutex  m_Lock;
+@@ -62,6 +64,16 @@ namespace winrt::WindowsSample::implementation
+         wistd::unique_ptr<SimpleFrameGenerator> m_spFrameGenerator;
+         wil::com_ptr_nothrow<IMFMediaType> m_spMediaType;
+ 
++        // Shutu M1-T5: IPC frame input (latest-frame stage lives inside).
++        wistd::unique_ptr<shutu_ipc::IpcFrameInput> m_spIpcInput;
++        wchar_t m_ipcPipeName[128] = L"";       // stable storage for ClientConfig
++        wchar_t m_ipcServerImage[64] = L"pipe-server.exe";
++        uint16_t m_ipcWantFormat = 0;           // envelope format code for current media type
++        UINT32 m_ipcWidth = 0;
++        UINT32 m_ipcHeight = 0;
++        ULONGLONG m_ipcBudgetBlockedUntil = 0;  // 10ms-budget circuit breaker cooldown
++        UINT32 m_ipcBudgetMs = 10;              // hard read/copy budget (documented)
++
+         bool m_bIsShutdown = false;
+         bool m_bSelected = false;
+         MF_STREAM_STATE m_streamState = MF_STREAM_STATE_STOPPED;
+@@ -72,4 +84,4 @@ namespace winrt::WindowsSample::implementation
+     };
+ }
+ 
+-#endif
++#endif
+diff --git a/Samples/VirtualCamera/VirtualCameraMediaSource/VirtualCameraMediaSource.vcxproj b/Samples/VirtualCamera/VirtualCameraMediaSource/VirtualCameraMediaSource.vcxproj
+index 987c46b..37819ca 100644
+--- a/Samples/VirtualCamera/VirtualCameraMediaSource/VirtualCameraMediaSource.vcxproj
++++ b/Samples/VirtualCamera/VirtualCameraMediaSource/VirtualCameraMediaSource.vcxproj
+@@ -54,6 +54,19 @@
+     <ClCompile Include="VirtualCameraMediaSourceActivate.cpp" />
+     <ClCompile Include="SimpleMediaStream.cpp" />
+     <ClCompile Include="winrtCommon.cpp" />
++    <!-- Shutu M1-T5: IPC frame input (Device Bridge read end). -->
++    <ClCompile Include="..\..\..\..\..\platforms\windows\virtual-camera\ipc\envelope_codec.cpp">
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
++    <ClCompile Include="..\..\..\..\..\platforms\windows\virtual-camera\ipc\control_codec.cpp">
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
++    <ClCompile Include="..\..\..\..\..\platforms\windows\virtual-camera\ipc\client_core.cpp">
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
++    <ClCompile Include="..\..\..\..\..\platforms\windows\virtual-camera\ipc\pipe_client.cpp">
++      <PrecompiledHeader>NotUsing</PrecompiledHeader>
++    </ClCompile>
+   </ItemGroup>
+   <ItemGroup>
+     <ClInclude Include="AugmentedMediaSource.h" />
+@@ -67,6 +80,11 @@
+     <ClInclude Include="VirtualCameraMediaSourceActivate.h" />
+     <ClInclude Include="SimpleMediaStream.h" />
+     <ClInclude Include="VirtualCameraMediaSource.h" />
++    <!-- Shutu M1-T5: IPC frame input headers. -->
++    <ClInclude Include="..\..\..\..\..\platforms\windows\virtual-camera\ipc\shutu_ipc.h" />
++    <ClInclude Include="..\..\..\..\..\platforms\windows\virtual-camera\ipc\client_core.h" />
++    <ClInclude Include="..\..\..\..\..\platforms\windows\virtual-camera\ipc\frame_stage.h" />
++    <ClInclude Include="..\..\..\..\..\platforms\windows\virtual-camera\ipc\pipe_client.h" />
+   </ItemGroup>
+   <PropertyGroup Label="Globals">
+     <ProjectGuid>{5C0C46DA-5780-4224-99D0-06A4D5F84A5F}</ProjectGuid>
+@@ -265,6 +283,12 @@
+       <IgnoreSpecificDefaultLibraries>libucrt.lib;%(IgnoreSpecificDefaultLibraries)</IgnoreSpecificDefaultLibraries>
+     </Link>
+   </ItemDefinitionGroup>
++  <!-- Shutu M1-T5: include path for the IPC read-end sources. -->
++  <ItemDefinitionGroup>
++    <ClCompile>
++      <AdditionalIncludeDirectories>$(ProjectDir)..\..\..\..\..\platforms\windows\virtual-camera\ipc;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
++    </ClCompile>
++  </ItemDefinitionGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+   <ImportGroup Label="ExtensionTargets">
+     <Import Project="$(SolutionDir)packages\Microsoft.Windows.CppWinRT.3.0.260520.1\build\native\Microsoft.Windows.CppWinRT.targets" Condition="Exists('$(SolutionDir)packages\Microsoft.Windows.CppWinRT.3.0.260520.1\build\native\Microsoft.Windows.CppWinRT.targets')" />
+@@ -278,4 +302,4 @@
+     <Error Condition="!Exists('$(SolutionDir)packages\Microsoft.Windows.CppWinRT.3.0.260520.1\build\native\Microsoft.Windows.CppWinRT.targets')" Text="$([System.String]::Format('$(ErrorText)', '$(SolutionDir)packages\Microsoft.Windows.CppWinRT.3.0.260520.1\build\native\Microsoft.Windows.CppWinRT.targets'))" />
+     <Error Condition="!Exists('$(SolutionDir)packages\Microsoft.Windows.ImplementationLibrary.1.0.260126.7\build\native\Microsoft.Windows.ImplementationLibrary.targets')" Text="$([System.String]::Format('$(ErrorText)', '$(SolutionDir)packages\Microsoft.Windows.ImplementationLibrary.1.0.260126.7\build\native\Microsoft.Windows.ImplementationLibrary.targets'))" />
+   </Target>
+-</Project>
+\ No newline at end of file
++</Project>
+\ No newline at end of file
+diff --git a/Samples/VirtualCamera/VirtualCameraTest/MediaSourceUT_Common.cpp b/Samples/VirtualCamera/VirtualCameraTest/MediaSourceUT_Common.cpp
+index 5e58b67..352663b 100644
+--- a/Samples/VirtualCamera/VirtualCameraTest/MediaSourceUT_Common.cpp
++++ b/Samples/VirtualCamera/VirtualCameraTest/MediaSourceUT_Common.cpp
+@@ -302,8 +302,11 @@ namespace VirtualCameraTest::impl
+             spEVRHelper = nullptr;
+         }
+ 
+-        LOG_COMMENT(L"Read 30 samples from stream index: %d ", streamIdx);
+-        for (uint32_t i = 0; i < 30; i++)
++        // Shutu M1-T5 (upstream diff D1, see DIFF_NOTES.md): 30 -> 300 so the
++        // streaming window outlasts the IPC client's connect + handshake +
++        // first-frame drain (~0.3s). Validation logic unchanged.
++        LOG_COMMENT(L"Read 300 samples from stream index: %d ", streamIdx);
++        for (uint32_t i = 0; i < 300; i++)
+         {
+             DWORD actualStreamIdx = 0;
+             DWORD flags = 0;
