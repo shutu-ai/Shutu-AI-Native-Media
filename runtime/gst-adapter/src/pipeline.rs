@@ -59,6 +59,30 @@ pub enum EosOutcome {
     Timeout,
 }
 
+/// appsink 帧视图（M1-T6 最小扩展，用户批准的范围调整）。
+///
+/// 借用映射缓冲——仅在回调返回前有效；GStreamer 具体类型已剥离，
+/// 消费方（device-bridge `gst-pipe-server`）据此构造 FrameEnvelope +
+/// payload 推入 Named Pipe（基线架构意图：gst-adapter 是唯一 GStreamer 平面）。
+/// 指标回调（M1-T2 语义）不受影响——两者在同一回调内先后执行。
+pub struct SinkFrame<'a> {
+    /// 映射后的整帧字节（长度 == map_size）。
+    pub data: &'a [u8],
+    /// 缓冲 PTS（管线时钟，运行内单调；跨进程时延基准由消费方另行打点）。
+    pub pts_ns: u64,
+    pub duration_ns: u64,
+    pub width: u32,
+    pub height: u32,
+    pub strides: [u64; 4],
+    pub plane_offsets: [u64; 4],
+    pub n_planes: u32,
+    pub map_size: u64,
+}
+
+/// 帧汇回调（同步；在 GStreamer streaming 线程执行——消费方必须只做
+/// 有界入队，禁止阻塞原语，基线 §3.4）。`None` = M1-T2 纯指标行为。
+pub type FrameSink = Arc<dyn Fn(&SinkFrame<'_>) + Send + Sync>;
+
 /// 视频测试管线句柄（Clone 不共享；同一实例的控制 API 可跨线程调用）。
 pub struct TestVideoPipeline {
     pipeline: gstreamer::Pipeline,
@@ -69,11 +93,23 @@ pub struct TestVideoPipeline {
 }
 
 impl TestVideoPipeline {
-    /// 构建管线（CREATED 态；未启动）。
+    /// 构建管线（CREATED 态；未启动）。纯指标路径（M1-T2 行为，无帧汇）。
     ///
     /// # Errors
     /// GStreamer 初始化失败、factory 缺失、元素构建/链接失败时返回错误。
     pub fn build(config: PipelineConfig) -> Result<Self, AdapterError> {
+        Self::build_with_frame_sink(config, None)
+    }
+
+    /// 构建管线并挂帧汇（M1-T6）。帧在 appsink 回调内先记指标（M1-T2 语义
+    /// 保持不变），后调用 `frame_sink`；sink 内仅允许有界快速入队。
+    ///
+    /// # Errors
+    /// 同 [`TestVideoPipeline::build`]。
+    pub fn build_with_frame_sink(
+        config: PipelineConfig,
+        frame_sink: Option<FrameSink>,
+    ) -> Result<Self, AdapterError> {
         let _ = crate::init()?;
         let caps = caps_for(&config.policy)?;
 
@@ -103,9 +139,10 @@ impl TestVideoPipeline {
         let metrics = Arc::new(PipelineMetrics::default());
         let m_cb = Arc::clone(&metrics);
         let delay_cb = Arc::clone(&config.consume_delay_us);
+        let sink_cb = frame_sink.clone();
         appsink_ref.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
-                .new_sample(move |sink| on_new_sample(sink, &m_cb, &delay_cb))
+                .new_sample(move |sink| on_new_sample(sink, &m_cb, &delay_cb, sink_cb.as_ref()))
                 .build(),
         );
 
@@ -350,11 +387,13 @@ fn plain_element(factory: &str) -> Result<Element, AdapterError> {
         .map_err(|e| AdapterError(format!("element {factory} build failed: {e}")))
 }
 
-/// appsink 回调：只做元数据记录（原子量 + ≤1024 字节头部哈希），零重活。
+/// appsink 回调：先记录元数据（原子量 + ≤1024 字节头部哈希，M1-T2 语义），
+/// 后调用帧汇（M1-T6；sink 内只允许有界快速入队）。零重活原则不变。
 fn on_new_sample(
     sink: &gstreamer_app::AppSink,
     metrics: &PipelineMetrics,
     delay_us: &AtomicU64,
+    frame_sink: Option<&FrameSink>,
 ) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
     let sample = match sink.pull_sample() {
         Ok(s) => s,
@@ -425,6 +464,22 @@ fn on_new_sample(
     };
     metrics.record_frame(frame);
 
+    // M1-T6：帧汇（借用映射缓冲；sink 报错/panic 隔离——计数但不致流水线崩溃）。
+    if let Some(cb) = frame_sink {
+        let view = SinkFrame {
+            data: slice,
+            pts_ns,
+            duration_ns,
+            width: video_info.width(),
+            height: video_info.height(),
+            strides,
+            plane_offsets,
+            n_planes: video_info.n_planes(),
+            map_size: slice.len() as u64,
+        };
+        cb(&view);
+    }
+
     // 测试专用背压注入（生产恒 0；上限 1 s，杜绝无限阻塞）。
     let d = delay_us.load(Ordering::Relaxed);
     if d > 0 {
@@ -435,8 +490,9 @@ fn on_new_sample(
 
 #[cfg(test)]
 mod tests {
-    use super::{LifecycleState, TestVideoPipeline};
+    use super::{LifecycleState, SinkFrame, TestVideoPipeline};
     use crate::config::PipelineConfig;
+    use std::sync::{Arc, Mutex};
 
     /// 构建即 CREATED；未启动无帧。
     #[test]
@@ -465,5 +521,67 @@ mod tests {
             p.state().unwrap_or_else(|e| panic!("state: {e}")),
             LifecycleState::Stopped
         );
+    }
+
+    /// M1-T6 帧汇：sink 收到帧且几何与 NV12 720p 布局一致、PTS 运行内单调。
+    #[test]
+    fn frame_sink_receives_720p_nv12_frames() {
+        /// (width, height, map_size, stride0, pts_ns) 收帧记录。
+        type SinkRecord = (u32, u32, u64, u64, u64);
+        let received: Arc<Mutex<Vec<SinkRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let r_cb = Arc::clone(&received);
+        let sink: crate::FrameSink = Arc::new(move |f: &SinkFrame<'_>| {
+            r_cb.lock()
+                .unwrap_or_else(|e| panic!("sink lock: {e}"))
+                .push((f.width, f.height, f.map_size, f.strides[0], f.pts_ns));
+        });
+        let p =
+            TestVideoPipeline::build_with_frame_sink(PipelineConfig::default_720p30(), Some(sink))
+                .unwrap_or_else(|e| panic!("build failed: {e}"));
+        p.start().unwrap_or_else(|e| panic!("start: {e}"));
+        // 有界等待 ≥5 帧（30fps ⇒ ~170ms 足够；上限 5s 防挂起）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if received
+                .lock()
+                .unwrap_or_else(|e| panic!("lock: {e}"))
+                .len()
+                >= 5
+            {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "no frames within 5s (got {})",
+                    received.lock().map(|v| v.len()).unwrap_or(0)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        p.stop().unwrap_or_else(|e| panic!("stop: {e}"));
+        let frames = received
+            .lock()
+            .unwrap_or_else(|e| panic!("lock: {e}"))
+            .clone();
+        assert!(
+            frames.len() >= 5,
+            "expected >=5 frames, got {}",
+            frames.len()
+        );
+        for (w, h, size, stride0, _pts) in &frames {
+            assert_eq!(*w, 1280);
+            assert_eq!(*h, 720);
+            assert_eq!(*size, 1280 * 720 * 3 / 2, "NV12 map size wrong");
+            assert_eq!(*stride0, 1280, "NV12 stride0 wrong");
+        }
+        // PTS 运行内单调不减
+        for pair in frames.windows(2) {
+            assert!(
+                pair[1].4 >= pair[0].4,
+                "PTS regression: {} -> {}",
+                pair[0].4,
+                pair[1].4
+            );
+        }
     }
 }

@@ -17,7 +17,7 @@ pub use config::{PipelineConfig, TestPattern};
 pub use metrics::{
     FrameInfo, MetricsSnapshot, PipelineMetrics, CLOCK_SOURCE_PTS, CLOCK_SOURCE_RECV,
 };
-pub use pipeline::{EosOutcome, LifecycleState, TestVideoPipeline};
+pub use pipeline::{EosOutcome, FrameSink, LifecycleState, SinkFrame, TestVideoPipeline};
 
 /// 适配层统一错误类型（消息即诊断；不 panic——clippy unwrap/expect 禁用下全程 `?` 传递）。
 #[derive(Debug, Clone)]

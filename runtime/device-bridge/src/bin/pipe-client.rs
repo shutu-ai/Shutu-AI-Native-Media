@@ -3,7 +3,7 @@
 //! 用法：
 //! ```text
 //! pipe-client --name <\\.\pipe\x> [--expect-image pipe-server.exe]
-//!             [--no-image-check] [--expect-frames N] [--seconds 10] [--hb-ms 1000]
+//!             [--no-image-check] [--no-pattern-check] [--expect-frames N] [--seconds 10] [--hb-ms 1000]
 //!             [--skip-first N] [--throttle-ms MS] [--reconnect N]
 //!             [--expect-format nv12|bgra --expect-width W --expect-height H]
 //! ```
@@ -76,6 +76,7 @@ struct Args {
     skip_first: u64,
     throttle_ms: u64,
     reconnect: u64,
+    no_pattern_check: bool,
     geometry: Option<ExpectGeometry>,
 }
 
@@ -93,6 +94,7 @@ fn parse_args() -> Result<Args, String> {
     let mut skip_first = 0u64;
     let mut throttle_ms = 0u64;
     let mut reconnect = 0u64;
+    let mut no_pattern_check = false;
     let mut geometry: Option<ExpectGeometry> = None;
     let mut i = 0;
     // 取 argv[i+1] 并推进（i 以参数传入，避免闭包长期借用）
@@ -107,6 +109,9 @@ fn parse_args() -> Result<Args, String> {
             "--name" => name = Some(val(&argv, &mut i)?),
             "--expect-image" => image = Some(val(&argv, &mut i)?),
             "--no-image-check" => image = None,
+            // M1-T6：真实帧源（gst-pipe-server SMPTE 图案）无 (seq&0xFF) 字节图案——
+            // 关闭字节级保真断言；几何核验（TH-03）与 pts 单调（TH-04）仍然生效。
+            "--no-pattern-check" => no_pattern_check = true,
             "--expect-frames" => {
                 expect_frames = Some(
                     val(&argv, &mut i)?
@@ -185,6 +190,7 @@ fn parse_args() -> Result<Args, String> {
         skip_first,
         throttle_ms,
         reconnect,
+        no_pattern_check,
         geometry,
     })
 }
@@ -239,6 +245,7 @@ async fn receive() -> Result<String, String> {
         device_bridge::ffi::current_process_cpu_times().map_err(|e| format!("cpu_times: {e}"))?;
 
     let expected_geometry = args.geometry;
+    let no_pattern_check = args.no_pattern_check;
     let skip_first = args.skip_first;
     let throttle = Duration::from_millis(args.throttle_ms);
     let expect_frames = args.expect_frames;
@@ -265,7 +272,11 @@ async fn receive() -> Result<String, String> {
                 // 段5 校验成本计时（PERF_PLAN v1.1 §4.4；仅记录）
                 let expected = (envelope.seq & 0xFF) as u8;
                 let t_v0 = device_bridge::ffi::qpc_now_ns().unwrap_or(0);
-                let corrupt = payload.iter().any(|&b| b != expected);
+                let corrupt = if no_pattern_check {
+                    false
+                } else {
+                    payload.iter().any(|&b| b != expected)
+                };
                 let t_v1 = device_bridge::ffi::qpc_now_ns().unwrap_or(0);
                 a.verify_ns.push(t_v1.saturating_sub(t_v0));
                 if corrupt {
