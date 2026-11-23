@@ -49,25 +49,39 @@ inline BOOL ProbeNow() {
     return (attr != INVALID_FILE_ATTRIBUTES) ? TRUE : FALSE;
 }
 
-// One-shot probe (process-lifetime cache): env var wins, then marker file.
-// Signature must match PINIT_ONCE_FN exactly (BOOL WINAPI).
-inline BOOL CALLBACK ProbeOnce(PINIT_ONCE /*init_once*/, PVOID /*param*/,
-                               PVOID* context) {
-    const BOOL on = ProbeNow();
-    if (context != nullptr) {
-        *context = on ? (PVOID)(uintptr_t)1 : nullptr;
-    }
-    return TRUE;
-}
-
 // Cached process-lifetime trace gate. Cheap after first call.
+//
+// 2026-11-23 real-machine finding (run G1-20261116-155907-4428, dump
+// svchost.exe.8872.dmp): the previous INIT_ONCE/InitOnceExecuteOnce gate
+// fast-failed svchost_FrameServer with 0xC00000F1 -- ntdll aborts when it
+// sees the INIT_ONCE in an orphaned in-progress state (value 1, no executing
+// claimant), killing the camera host and surfacing to apps as
+// 0x800706BE / 0xA00F4241. Reproduced 4x. A diagnostics facility must never
+// be able to kill the media host, and this gate runs even when tracing is
+// OFF. The interlocked-integer state machine below has no OS state to
+// corrupt: worst case under a stray write is a wrong boolean, never process
+// death. States: 0=unknown, 1=probing, 2=done(off), 3=done(on).
 inline BOOL IsEnabled() {
-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-    PVOID result = nullptr;
-    if (!InitOnceExecuteOnce(&once, &ProbeOnce, nullptr, &result)) {
-        return FALSE;  // init failed => fail closed (stay silent)
+    static volatile LONG s_state = 0;
+    LONG st = InterlockedCompareExchange(&s_state, 0, 0);
+    if (st >= 2) {
+        return st == 3 ? TRUE : FALSE;
     }
-    return result != nullptr;
+    if (InterlockedCompareExchange(&s_state, 1, 0) == 0) {
+        const BOOL on = ProbeNow();
+        InterlockedExchange(&s_state, on ? 3 : 2);
+        return on;
+    }
+    // Another thread is probing; the probe is microseconds. Spin briefly,
+    // then fall back to an uncached probe (benign duplicate cost only).
+    for (int i = 0; i < 2000; ++i) {
+        st = InterlockedCompareExchange(&s_state, 0, 0);
+        if (st >= 2) {
+            return st == 3 ? TRUE : FALSE;
+        }
+        YieldProcessor();
+    }
+    return ProbeNow();
 }
 
 inline void EmitLine(const char* line) {
