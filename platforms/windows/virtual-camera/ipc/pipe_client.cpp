@@ -73,36 +73,40 @@ StageCopy IpcFrameInput::TryCopyLatest(uint8_t* dest, LONG pitch, size_t dest_le
     const uint64_t t0 = QpcNs();
     const StageCopy rc =
         stage_.TryCopyLatest(dest, pitch, dest_len, want_format, width, height,
-                             &last_copied_epoch_, is_new, env_out);
+                             &last_copied_epoch_, is_new, env_out, NowMs());
     // Ring only SUCCESSFUL copies: Empty/mismatch paths are ~zero-cost and
     // would drag the percentiles away from the frame-delivery span of interest.
     if (rc == StageCopy::Ok) {
-        RecordCopyNs(QpcNs() - t0);
+        copy_ring_.Record(QpcNs() - t0);
     }
     return rc;
 }
 
-void IpcFrameInput::RecordCopyNs(uint64_t ns) {
-    std::lock_guard<std::mutex> lock(perf_m_);
-    perf_ring_[perf_pos_] = ns;
-    perf_pos_ = (perf_pos_ + 1) % kPerfRing;
-    if (perf_len_ < kPerfRing) {
-        perf_len_ += 1;
+void IpcFrameInput::NsRing::Record(uint64_t ns) {
+    std::lock_guard<std::mutex> lock(m);
+    slots[pos] = ns;
+    pos = (pos + 1) % kCapacity;
+    if (len < kCapacity) {
+        len += 1;
     }
 }
 
-PerfSnapshot IpcFrameInput::copy_perf() const {
-    uint64_t sorted[kPerfRing];
+PerfSnapshot IpcFrameInput::NsRing::Snapshot() const {
+    uint64_t sorted[kCapacity];
     size_t n = 0;
     {
-        std::lock_guard<std::mutex> lock(perf_m_);
-        n = perf_len_;
+        std::lock_guard<std::mutex> lock(m);
+        n = len;
         for (size_t i = 0; i < n; ++i) {
-            sorted[i] = perf_ring_[i];
+            sorted[i] = slots[i];
         }
     }
     std::sort(sorted, sorted + n);
     return MakePerfSnapshot(sorted, n);
+}
+
+PerfSnapshot IpcFrameInput::copy_perf() const {
+    return copy_ring_.Snapshot();
 }
 
 Health IpcFrameInput::health() const {

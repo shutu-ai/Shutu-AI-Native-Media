@@ -33,12 +33,12 @@ $files = @(
     'Samples/VirtualCamera/VirtualCameraTest/MediaSourceUT_Common.cpp'
 )
 
-# 预期补丁结果哈希（M1-T6 交付态 2026-11-17，run G1-20261116-155907-4428；
+# 预期补丁结果哈希（M1-T6 交付态：2026-11-17 建立，2026-11-24 回调预算修复后更新，run G1-20261116-155907-4428；
 # = 0001+0002 全部应用后的最终态。worktree 为 LF 字节——应用前脚本会把
 # 目标克隆统一为 LF，保证逐字节可比）。
 $EXPECTED = @{
-    'Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp'   = 'f00c3579051f10cb59295cf23e3a20388c46c0541df68b8df8ba8c555a78b56e'
-    'Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h'     = '676e1615c8278f6b3c1dc014de80a9a5c4a5bda24447559311e265adc4730e81'
+    'Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp'   = 'ef75044b97eae72d5210878ac97b9a7d3264a44f5eed3d4da06670e198515068'
+    'Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h'     = 'ff8670eaf4489f2d7e15d8b74bb965e9a82dbcd12d688b43a96cf927d1ee6465'
     'Samples/VirtualCamera/VirtualCameraMediaSource/VirtualCameraMediaSource.vcxproj' = '8d9856b3609878a76254b0eb81f0b7de3f33602941f16f8ceaea807e048bb2cd'
     'Samples/VirtualCamera/VirtualCameraTest/MediaSourceUT_Common.cpp'       = '36f0874403127932df8d6150de616569c7aacd1b0b99534d373414a800cf765a'
 }

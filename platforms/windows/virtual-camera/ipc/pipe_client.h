@@ -48,6 +48,13 @@ public:
     // stage copies (ns spans, callback-side view). Cumulative across reconnects;
     // read any time (short mutex hold) or after Stop().
     PerfSnapshot copy_perf() const;
+    // M1-T6 (goal sec 6): whole-RequestSample span ring -- entry -> return,
+    // including the stream-lock wait, placeholder serves and the event queue.
+    // The callback budget is judged on THIS span (the copy-only view above
+    // stayed inside budget while placeholder callbacks ran at 15-33 ms).
+    // Written by the MF callback thread; read any time or after Stop().
+    void RecordReqNs(uint64_t ns) { req_ring_.Record(ns); }
+    PerfSnapshot req_perf() const { return req_ring_.Snapshot(); }
     // M1-T6: wait/copy/publish split from the stage slot (totals + maxes).
     StagePerf stage_perf() const { return stage_.perf(); }
     const wchar_t* pipe_name() const { return cfg_.pipe_full_name; }
@@ -61,6 +68,23 @@ public:
     int64_t budget_violations() const { return budget_violations_; }
 
 private:
+    // M1-T6 perf ring: the last kCapacity ns spans (nearest-rank percentiles).
+    // The dedicated mutex is held for one slot store / one read-out
+    // (microseconds, bounded -- same discipline as the stage slot).
+    struct NsRing {
+        void Record(uint64_t ns);
+        PerfSnapshot Snapshot() const;
+        static constexpr size_t kCapacity = 1024;
+        mutable std::mutex m;
+        uint64_t slots[kCapacity] = {};
+        size_t pos = 0;  // next write slot (wraps)
+        size_t len = 0;  // valid samples (caps at kCapacity)
+    };
+    // Successful TryCopyLatest spans (callback-side view).
+    NsRing copy_ring_;
+    // Whole RequestSample spans.
+    NsRing req_ring_;
+
     void OnFrame(const DecodedEnvelope& env, const uint8_t* payload,
                  uint32_t len, uint64_t now_ms) override;
     static unsigned __stdcall ThreadMain(void* arg);
@@ -83,17 +107,6 @@ private:
     volatile LONG64 budget_violations_ = 0;
     // S3-1 fail-open telemetry: OpenProcess denied across token boundaries.
     volatile LONG64 identity_checks_denied_ = 0;
-
-    // M1-T6 perf ring: last kPerfRing successful TryCopyLatest spans (ns).
-    // Written on the MF callback thread, read by copy_perf(); the dedicated
-    // mutex is held for one slot store/read (microseconds, bounded -- same
-    // discipline as the stage slot).
-    static constexpr size_t kPerfRing = 1024;
-    mutable std::mutex perf_m_;
-    uint64_t perf_ring_[kPerfRing] = {};
-    size_t perf_pos_ = 0;   // next write slot (wraps)
-    size_t perf_len_ = 0;   // valid samples (caps at kPerfRing)
-    void RecordCopyNs(uint64_t ns);
 };
 
 // Pipe full-name normalization (client.rs full_pipe_name mirror): accept bare

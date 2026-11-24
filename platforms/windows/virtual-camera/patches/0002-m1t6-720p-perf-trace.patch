@@ -1,5 +1,5 @@
 diff --git a/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp b/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp
-index 9760291..867d7cb 100644
+index 9760291..710c149 100644
 --- a/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp
 +++ b/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.cpp
 @@ -34,36 +34,48 @@ namespace winrt::WindowsSample::implementation
@@ -79,18 +79,26 @@ index 9760291..867d7cb 100644
  
          RETURN_IF_FAILED(MFCreateAttributes(&m_spAttributes, 10));
          RETURN_IF_FAILED(_SetStreamAttributes(m_spAttributes.get()));
-@@ -190,6 +202,10 @@ namespace winrt::WindowsSample::implementation
+@@ -189,7 +201,18 @@ namespace winrt::WindowsSample::implementation
+             _In_ IUnknown* pToken
          )
      {
++        // Shutu M1-T6 (goal sec 6): whole-callback anchor, taken BEFORE the
++        // stream lock so the lock wait is inside the measured span -- the budget
++        // applies to what the caller experiences, not only to the frame copy.
++        const uint64_t reqT0Ns = shutu_ipc::QpcNs();
          winrt::slim_lock_guard lock(m_Lock);
-+        // Shutu M1-T6 (goal sec 6): full callback duration anchor -- the
-+        // success-path span is exported at return and summarized at stop.
-+        LARGE_INTEGER reqT0{}, reqT1{};
-+        QueryPerformanceCounter(&reqT0);
++        {
++            const uint64_t lockNs = shutu_ipc::QpcNs() - reqT0Ns;
++            if (lockNs > m_perfLockWaitNsMax)
++            {
++                m_perfLockWaitNsMax = lockNs;
++            }
++        }
          wil::com_ptr_nothrow<IMFSample> sample;
          wil::com_ptr_nothrow<IMFMediaBuffer> outputBuffer;
          LONG pitch = 0;
-@@ -268,6 +284,22 @@ namespace winrt::WindowsSample::implementation
+@@ -268,6 +291,22 @@ namespace winrt::WindowsSample::implementation
                              shutu_trace::Write("stream: ipc frame seq=%llu copied",
                                                 (unsigned long long)envMeta.seq);
                          }
@@ -113,29 +121,144 @@ index 9760291..867d7cb 100644
                      }
                  }
                  else if (copyResult == shutu_ipc::StageCopy::Empty)
-@@ -324,6 +356,21 @@ namespace winrt::WindowsSample::implementation
+@@ -292,16 +331,47 @@ namespace winrt::WindowsSample::implementation
+ 
+         if (!ipcCopied)
+         {
+-            // Placeholder path (upstream synthetic test card). Also the
+-            // degraded/disconnected presentation: static pattern while the
+-            // device health flag reports Degraded.
++            // Placeholder path (upstream synthetic test card). Serves the
++            // degraded presentations: empty stage (never had a frame) AND a
++            // stale stage (no fresh frame for > 1s -- producer killed or
++            // stalled; goal sec 5). Frames younger than the grace ride
++            // through transient reconnect gaps as redeliveries.
+             static uint32_t s_placeholderTick = 0;  // diagnostics sampling only
+             if (m_spIpcInput != nullptr && ++s_placeholderTick % 200 == 1)
+             {
+                 shutu_trace::Write("stream: placeholder tick #%u want=%u",
+                                    s_placeholderTick, m_ipcWantFormat);
+             }
+-            RETURN_IF_FAILED(m_spFrameGenerator->CreateFrame(pbuf, bufferLength, pitch, m_rgbMask));
++            HRESULT hrCard = S_OK;
++            if (m_ipcWantFormat != 0)
++            {
++                // Shutu M1-T6 (goal sec 6): pre-rendered card = row memcpys
++                // (~30 us at 720p). Rendered at StartInternal and re-rendered by
++                // SetRGBMask -- both outside this callback. The lazy re-render
++                // below is a safety net only (it must not be reached: it costs
++                // ~15-33 ms at 720p and is counted by the whole-callback budget).
++                if (!m_placeholder.Matches(m_ipcWantFormat, m_ipcWidth, m_ipcHeight,
++                                           m_rgbMask))
++                {
++                    hrCard = PreparePlaceholderLocked();
++                }
++                if (SUCCEEDED(hrCard) &&
++                    !m_placeholder.CopyTo(pbuf, pitch, bufferLength))
++                {
++                    hrCard = E_UNEXPECTED;
++                }
++            }
++            else
++            {
++                // Media types the IPC path does not carry: upstream generator.
++                hrCard = m_spFrameGenerator->CreateFrame(pbuf, bufferLength, pitch, m_rgbMask);
++            }
++            if (FAILED(hrCard))
++            {
++                // Never hand a still-locked buffer back to the sample allocator.
++                (void)buffer2D->Unlock2D();
++                RETURN_IF_FAILED(hrCard);
++            }
+         }
+         // ==== end Shutu M1-T5 ====
+         //RETURN_IF_FAILED(WriteSampleData(pbuf, bufferLength, pitch, NUM_IMAGE_COLS, NUM_IMAGE_ROWS));
+@@ -324,6 +394,34 @@ namespace winrt::WindowsSample::implementation
              S_OK,
              sample.get()));
  
-+        // Shutu M1-T6: success-path callback duration export (goal sec 6).
-+        QueryPerformanceCounter(&reqT1);
++        // Shutu M1-T6 (goal sec 6): whole-callback duration accounting. The
++        // budget covers the ENTIRE callback (lock wait + sample allocation +
++        // frame copy or placeholder + event queue), not only TryCopyLatest --
++        // the copy-only check above stayed at 0 while placeholder callbacks ran
++        // at 15-33 ms (real-machine finding 2026-11-24).
 +        {
-+            LARGE_INTEGER qpf{};
-+            QueryPerformanceFrequency(&qpf);
-+            const uint64_t reqNs = (uint64_t)(reqT1.QuadPart - reqT0.QuadPart) *
-+                                   1000000000ULL / (uint64_t)qpf.QuadPart;
++            const uint64_t reqNs = shutu_ipc::QpcNs() - reqT0Ns;
 +            m_perfReqNsTotal += reqNs;
 +            if (reqNs > m_perfReqNsMax)
 +            {
 +                m_perfReqNsMax = reqNs;
 +            }
++            if (m_perfReqFirstPending)
++            {
++                m_perfReqFirstNs = reqNs;
++                m_perfReqFirstPending = false;
++            }
++            if (shutu_ipc::ExceedsCallbackBudget(reqNs, m_ipcBudgetMs))
++            {
++                m_perfReqOverBudget += 1;
++            }
 +            m_perfReqCount += 1;
++            if (m_spIpcInput != nullptr)
++            {
++                m_spIpcInput->RecordReqNs(reqNs);  // percentile ring (p50/p95/p99)
++            }
 +        }
 +
          return S_OK;
      }
  
-@@ -618,6 +665,34 @@ namespace winrt::WindowsSample::implementation
+@@ -499,6 +597,33 @@ namespace winrt::WindowsSample::implementation
+         return S_OK;
+     }
+ 
++    _Requires_lock_held_(m_Lock)
++    HRESULT SimpleMediaStream::PreparePlaceholderLocked()
++    {
++        if (m_spFrameGenerator == nullptr)
++        {
++            return E_PENDING;  // no card before the stream start initializes the generator
++        }
++        return m_placeholder.Prepare(
++            m_ipcWantFormat, m_ipcWidth, m_ipcHeight, m_rgbMask,
++            [this](BYTE* buf, DWORD len, LONG cardPitch, ULONG mask) {
++                return m_spFrameGenerator->CreateFrame(buf, len, cardPitch, mask);
++            });
++    }
++
++    void SimpleMediaStream::SetRGBMask(uint32_t rgbMask)
++    {
++        winrt::slim_lock_guard lock(m_Lock);
++        m_rgbMask = rgbMask;
++        // Shutu M1-T6 (goal sec 6): keep the degraded card in step with the
++        // color mask by re-rendering it here. Failures are ignored on purpose:
++        // the callback's lazy path re-renders (and counts against the budget).
++        if (m_ipcWantFormat != 0 && m_ipcWidth != 0 && m_ipcHeight != 0)
++        {
++            (void)PreparePlaceholderLocked();
++        }
++    }
++
+     _Requires_lock_held_(m_Lock)
+     HRESULT SimpleMediaStream::StartInternal(bool bSendEvent, IMFMediaType* pNewMediaType)
+     {
+@@ -554,6 +679,15 @@ namespace winrt::WindowsSample::implementation
+             {
+                 m_ipcWantFormat = shutu_ipc::kPixelFormatBgra;
+             }
++            if (m_ipcWantFormat != 0)
++            {
++                // Shutu M1-T6 (goal sec 6): render the degraded card ONCE, here
++                // and not in RequestSample. Cost of this single render is on the
++                // stream-start path (tens of ms at 720p); every placeholder the
++                // callback serves afterwards is a row memcpy (~30 us).
++                RETURN_IF_FAILED(PreparePlaceholderLocked());
++            }
++            m_perfReqFirstPending = true;  // next RequestSample = first of this start
+             // M1-T5 diagnostics: prove the gate decision inside Frame Server.
+             shutu_trace::Write("stream: StartInternal w=%u h=%u want=%u running=%d",
+                                width, height, m_ipcWantFormat,
+@@ -618,6 +752,45 @@ namespace winrt::WindowsSample::implementation
                  (unsigned long long)st.corrupt_total,
                  (unsigned long long)st.invalid_total,
                  (unsigned long long)st.identity_checks_denied);
@@ -144,17 +267,28 @@ index 9760291..867d7cb 100644
 +            // Trace-gated (default OFF); enable for a measurement run via
 +            // SHUTU_VCAM_TRACE=1 or C:\ProgramData\Shutu\trace.enabled.
 +            const shutu_ipc::PerfSnapshot pf = m_spIpcInput->copy_perf();
++            // Shutu M1-T6 (goal sec 6): whole-callback percentiles (last 1024
++            // callbacks, live + placeholder alike).
++            const shutu_ipc::PerfSnapshot rq = m_spIpcInput->req_perf();
 +            const shutu_ipc::StagePerf sp = m_spIpcInput->stage_perf();
 +            const uint64_t reqAvgUs =
 +                m_perfReqCount > 0 ? (m_perfReqNsTotal / m_perfReqCount) / 1000 : 0;
 +            shutu_trace::Write(
-+                "perf: req_avg_us=%llu req_max_us=%llu req_n=%u"
++                "perf: req_avg_us=%llu req_max_us=%llu req_n=%u req_first_us=%llu"
++                " req_over_budget=%u lock_wait_max_us=%llu"
++                " | req p50_us=%.1f p95_us=%.1f p99_us=%.1f"
 +                " | copy p50_us=%.1f p95_us=%.1f p99_us=%.1f max_us=%.1f n=%llu"
 +                " | stage wait_avg_us=%llu wait_max_us=%llu copy_avg_us=%llu copy_max_us=%llu pub_avg_us=%llu pub_max_us=%llu"
-+                " | budget_viol=%llu ph=%llu redeliv=%llu",
++                " | copy_over_budget=%llu ph=%llu redeliv=%llu",
 +                (unsigned long long)reqAvgUs,
 +                (unsigned long long)(m_perfReqNsMax / 1000),
 +                m_perfReqCount,
++                (unsigned long long)(m_perfReqFirstNs / 1000),
++                m_perfReqOverBudget,
++                (unsigned long long)(m_perfLockWaitNsMax / 1000),
++                rq.ns_p50 / 1000.0,
++                rq.ns_p95 / 1000.0,
++                rq.ns_p99 / 1000.0,
 +                pf.ns_p50 / 1000.0, pf.ns_p95 / 1000.0, pf.ns_p99 / 1000.0,
 +                (double)pf.ns_max / 1000.0,
 +                (unsigned long long)pf.count,
@@ -171,19 +305,61 @@ index 9760291..867d7cb 100644
          }
  
 diff --git a/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h b/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h
-index 971fc84..f53948d 100644
+index 971fc84..87bc392 100644
 --- a/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h
 +++ b/Samples/VirtualCamera/VirtualCameraMediaSource/SimpleMediaStream.h
-@@ -74,6 +74,13 @@ namespace winrt::WindowsSample::implementation
+@@ -8,7 +8,9 @@
+ #include "SimpleMediaSource.h"
+ #include "VirtualCameraMediaSource.h"
+ // Shutu M1-T5: IPC frame input (Device Bridge read end).
++#include "callback_budget.h"
+ #include "pipe_client.h"
++#include "placeholder_cache.h"
+ 
+ namespace winrt::WindowsSample::implementation
+ {
+@@ -43,10 +45,18 @@ namespace winrt::WindowsSample::implementation
+         DWORD Id() const { return m_dwStreamId; }
+         MFSampleAllocatorUsage SampleAlloactorUsage() const { return m_allocatorUsage; }
+ 
+-        void SetRGBMask(uint32_t rgbMask) { winrt::slim_lock_guard lock(m_Lock);  m_rgbMask = rgbMask; }
++        // Shutu M1-T6 (goal sec 6): the degraded card is drawn with the color
++        // mask, so a mask change re-renders it HERE (outside RequestSample);
++        // otherwise the next placeholder-serving callback would run the
++        // ~15-33 ms render inside the callback.
++        void SetRGBMask(uint32_t rgbMask);
+         uint32_t GetRGBMask() { winrt::slim_lock_guard lock(m_Lock);  return m_rgbMask; }
+ 
+     private:
++        // Shutu M1-T6: render the degraded card once (upstream generator) into
++        // m_placeholder for the current format / geometry / color mask.
++        _Requires_lock_held_(m_Lock) HRESULT PreparePlaceholderLocked();
++
+         _Requires_lock_held_(m_Lock) HRESULT _CheckShutdownRequiresLock();
+         _Requires_lock_held_(m_Lock) HRESULT _SetStreamAttributes(IMFAttributes* pAttributeStore);
+         _Requires_lock_held_(m_Lock) HRESULT _SetStreamDescriptorAttributes(IMFAttributes* pAttributeStore);
+@@ -74,6 +84,25 @@ namespace winrt::WindowsSample::implementation
          ULONGLONG m_ipcBudgetBlockedUntil = 0;  // 10ms-budget circuit breaker cooldown
          UINT32 m_ipcBudgetMs = 10;              // hard read/copy budget (documented)
  
-+        // Shutu M1-T6 (goal sec 6): RequestSample success-path duration
-+        // accumulators. MF callback thread only; all access under m_Lock.
-+        // Exported via the StopInternal perf summary (trace-gated).
++        // Shutu M1-T6 (goal sec 6): degraded-presentation card, rendered ONCE at
++        // stream start (re-rendered only if color mode / geometry change). The
++        // upstream generator re-renders pixel by pixel on every call (~15-33 ms
++        // at 720p, inside this callback) -- over the 10 ms budget.
++        shutu_ipc::PlaceholderCache m_placeholder;
++
++        // Shutu M1-T6 (goal sec 6): RequestSample duration accumulators
++        // (whole callback, measured from entry -- BEFORE the stream lock -- so
++        // the lock wait is inside the measured span). MF callback thread only;
++        // all access under m_Lock. Cumulative across stream starts; exported
++        // via the StopInternal perf summary (trace-gated).
 +        uint64_t m_perfReqNsTotal = 0;
 +        uint64_t m_perfReqNsMax = 0;
 +        uint32_t m_perfReqCount = 0;
++        uint32_t m_perfReqOverBudget = 0;   // callbacks longer than m_ipcBudgetMs
++        uint64_t m_perfReqFirstNs = 0;      // first callback of the latest start
++        bool m_perfReqFirstPending = false; // set by StartInternal
++        uint64_t m_perfLockWaitNsMax = 0;   // entry -> lock acquired
 +
          bool m_bIsShutdown = false;
          bool m_bSelected = false;

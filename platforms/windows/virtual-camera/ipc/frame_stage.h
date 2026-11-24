@@ -66,6 +66,16 @@ inline uint64_t QpcNs() {
 
 class FrameStage {
 public:
+    // Goal sec 5 (2026-11-24): a staged frame older than this (in the
+    // GetTickCount64 domain of Publish's now_ms) is served as Empty so a
+    // dead/stalled producer degrades to the placeholder path instead of
+    // freezing the consumer on its last frame forever. The grace rides
+    // through transient reconnect gaps (< 1s, seen during camera switching).
+    static constexpr uint64_t kDefaultStalenessMs = 1000;
+
+    // Test seam; call before concurrent use (plain member, no locking).
+    void set_staleness_ms(uint64_t ms) { staleness_ms_ = ms; }
+
     // Publisher (client thread). Copies payload into the slot.
     void Publish(const DecodedEnvelope& env, const uint8_t* payload,
                  uint32_t len, uint64_t now_ms) {
@@ -110,11 +120,21 @@ public:
     StageCopy TryCopyLatest(uint8_t* dest, LONG pitch, size_t dest_len,
                             uint16_t want_format, uint32_t width, uint32_t height,
                             uint64_t* last_copied_epoch, bool* is_new,
-                            DecodedEnvelope* env_out) {
+                            DecodedEnvelope* env_out,
+                            uint64_t now_ms = 0) {
         const uint64_t tw0 = QpcNs();
         std::lock_guard<std::mutex> lock(m_);
         RecordNs(wait_ns_total_, wait_ns_max_, wait_count_, QpcNs() - tw0);
         if (bytes_ == 0) {
+            return StageCopy::Empty;
+        }
+        // Staleness gate (goal sec 5): now_ms == 0 keeps the legacy unbounded
+        // behavior (existing callers/tests); the production wrapper passes
+        // NowMs(). Checked before format compares -- a stale frame is served
+        // as Empty regardless of geometry, so the consumer counts a
+        // placeholder instead of presenting a frozen image.
+        if (now_ms != 0 && published_ms_ != 0 &&
+            now_ms - published_ms_ > staleness_ms_) {
             return StageCopy::Empty;
         }
         if (env_.pixel_format != want_format) {
@@ -183,6 +203,7 @@ private:
     uint32_t bytes_ = 0;
     uint64_t published_ms_ = 0;
     uint64_t publish_epoch_ = 0;
+    uint64_t staleness_ms_ = kDefaultStalenessMs;
     std::atomic<uint64_t> wait_ns_total_{0};
     std::atomic<uint64_t> wait_ns_max_{0};
     std::atomic<uint64_t> wait_count_{0};

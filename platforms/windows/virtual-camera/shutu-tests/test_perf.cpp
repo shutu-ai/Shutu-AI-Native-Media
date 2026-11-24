@@ -7,12 +7,15 @@
 //
 // Called from test_main.cpp (same CHECK harness).
 
+#include "../ipc/callback_budget.h"
 #include "../ipc/pipe_client.h"
+#include "../ipc/placeholder_cache.h"
 #include "../ipc/shutu_trace.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -158,6 +161,73 @@ void TestStagePerfSplit() {
 // Goal sec 6 "stress FrameStage lock-copy": publisher hammering the slot
 // while the consumer copies -- the callback-side wait (mutex hold by the
 // publisher's staged memcpy) must stay far below the 10ms budget.
+// Goal sec 5 (2026-11-24 real-machine finding, run G1-20261116-155907-4428):
+// killing the producer mid-stream froze the app on the LAST REAL frame
+// forever -- redelivery has no staleness bound, so a dead producer presents
+// a frozen image with no degraded signal (goal sec 5 expects the placeholder
+// to appear). Contract after the fix: a staged frame older than
+// staleness_ms_ (default 1s, riding through transient reconnect gaps) is
+// served as Empty => the MF callback takes the placeholder path.
+void TestStageStaleness() {
+    FrameStage stage;
+    const uint32_t w = 320, h = 240;
+    std::vector<uint8_t> dest((size_t)w * h * 3 / 2 + 4096);
+    uint64_t epoch = 0;
+    bool is_new = false;
+    DecodedEnvelope env_out{};
+
+    // Fresh frame (published at T=10000, checked at T=10500, grace 1000ms)
+    // copies normally with now_ms supplied.
+    TestFrame f = MakeNv12Frame(w, h, 1);
+    stage.Publish(f.env, f.payload.data(), f.env.payload_len, 10000);
+    CHECK(stage.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
+                              kPixelFormatNv12, w, h, &epoch, &is_new,
+                              &env_out, 10500) == StageCopy::Ok);
+    CHECK(env_out.seq == 1);
+
+    // Frame age 1001ms > grace => Empty (placeholder path), NOT Ok-redelivery.
+    CHECK(stage.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
+                              kPixelFormatNv12, w, h, &epoch, &is_new,
+                              &env_out, 11001) == StageCopy::Empty);
+    // Boundary: age exactly == grace is still fresh (strict >).
+    CHECK(stage.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
+                              kPixelFormatNv12, w, h, &epoch, &is_new,
+                              &env_out, 11000) == StageCopy::Ok);
+
+    // A republish resets freshness (producer restarted / resumed).
+    TestFrame g = MakeNv12Frame(w, h, 2);
+    stage.Publish(g.env, g.payload.data(), g.env.payload_len, 12000);
+    CHECK(stage.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
+                              kPixelFormatNv12, w, h, &epoch, &is_new,
+                              &env_out, 12100) == StageCopy::Ok);
+    CHECK(env_out.seq == 2);
+
+    // Legacy call shape (no now_ms) stays unbounded: existing callers and
+    // tests keep the old semantics (0 = no staleness check).
+    CHECK(stage.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
+                              kPixelFormatNv12, w, h, &epoch, &is_new,
+                              &env_out) == StageCopy::Ok);
+
+    // Configurable grace: tighten to 100ms and re-check the boundary.
+    stage.set_staleness_ms(100);
+    TestFrame p = MakeNv12Frame(w, h, 3);
+    stage.Publish(p.env, p.payload.data(), p.env.payload_len, 20000);
+    CHECK(stage.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
+                              kPixelFormatNv12, w, h, &epoch, &is_new,
+                              &env_out, 20100) == StageCopy::Ok);
+    CHECK(stage.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
+                              kPixelFormatNv12, w, h, &epoch, &is_new,
+                              &env_out, 20101) == StageCopy::Empty);
+    // Stale frames still count as Empty regardless of format match state:
+    // staleness wins over mismatch (checked before format compare).
+    CHECK(stage.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
+                              kPixelFormatBgra, w, h, &epoch, &is_new,
+                              &env_out, 90000) == StageCopy::Empty);
+
+    // Reset grace for any later test in this TU.
+    stage.set_staleness_ms(FrameStage::kDefaultStalenessMs);
+}
+
 void TestStageLockStress() {
     FrameStage stage;
     const uint32_t w = 1280, h = 720;
@@ -233,6 +303,50 @@ void TestCopyPerfRingPlumbing() {
     CHECK(input.stage_perf().copy_count == 0);
 }
 
+// Goal sec 6: the whole-RequestSample ring -- the callback budget is judged on
+// this span (entry -> return), independent of the copy-only ring.
+void TestReqPerfRing() {
+    ClientConfig cfg;
+    DefaultConfig(L"\\\\.\\pipe\\shutu-ci-req-ring", L"pipe-server.exe", &cfg);
+    IpcFrameInput input(cfg);
+    CHECK(input.req_perf().count == 0);
+
+    for (uint64_t ns = 1000; ns <= 5000; ns += 1000) {
+        input.RecordReqNs(ns);
+    }
+    const PerfSnapshot p = input.req_perf();
+    CHECK(p.count == 5);
+    CHECK(p.ns_p50 == 3000.0);
+    CHECK(p.ns_p95 == 5000.0);  // nearest rank: ceil(0.95 * 5) = 5th value
+    CHECK(p.ns_p99 == 5000.0);
+    CHECK(p.ns_max == 5000.0);
+
+    // The two rings are independent: nothing entered the copy ring.
+    CHECK(input.copy_perf().count == 0);
+}
+
+// Goal sec 6: the whole-callback budget conversion has ONE definition. The first
+// cut of the over-budget counter multiplied milliseconds by 10,000,000 (the
+// 100 ns-per-second factor) instead of 1,000,000 ns per millisecond -- a 10 ms
+// budget that silently became 100 ms, i.e. exactly the 15-33 ms placeholder
+// callbacks it was built to count went uncounted (caught in code review).
+void TestCallbackBudget() {
+    CHECK(kNsPerMs == 1000000ULL);
+    CHECK(kCallbackBudgetMs == 10);
+    CHECK(kCallbackBudgetNs == 10000000ULL);
+
+    CHECK(!ExceedsCallbackBudget(0));
+    CHECK(!ExceedsCallbackBudget(999999ULL));     // ~1 ms
+    CHECK(!ExceedsCallbackBudget(9999999ULL));    // 9.999 ms
+    CHECK(!ExceedsCallbackBudget(10000000ULL));   // exactly 10 ms: not over (strict >)
+    CHECK(ExceedsCallbackBudget(10000001ULL));    // 10.001 ms
+    CHECK(ExceedsCallbackBudget(15000000ULL));    // placeholder callbacks measured on the real machine
+    CHECK(ExceedsCallbackBudget(33000000ULL));
+    CHECK(ExceedsCallbackBudget(109000000ULL));   // the cold-path callback observed before the fix
+    CHECK(!ExceedsCallbackBudget(99999999ULL, 100));  // explicit budget parameter
+    CHECK(ExceedsCallbackBudget(100000001ULL, 100));
+}
+
 void TestTraceGating() {
     // Marker file presence would make the marker-dependent assertions
     // environment-dependent; detect and downgrade to informational.
@@ -263,10 +377,151 @@ void TestTraceGating() {
 }  // namespace
 
 // Called from test_main.cpp after TestClientCore().
+// Goal sec 6 (real-machine 2026-11-24): the upstream test card is re-rendered
+// pixel by pixel on EVERY RequestSample that serves a placeholder (~15-33 ms per
+// frame at 720p -- 1.5-3x the 10 ms callback budget, and outside the copy-budget
+// accounting, which only wrapped TryCopyLatest). Contract after the fix: the
+// card is rendered once, outside the callback, and served as row memcpys; the
+// card is never served from a half-updated cache (commit-on-success only).
+void TestPlaceholderCache() {
+    const uint32_t w = 8, h = 4;
+    const auto y_at = [&](uint32_t r, uint32_t c) { return (uint8_t)(r * 10 + c); };
+
+    // Synthetic renderer with the upstream CreateFrame shape (compact pitch).
+    const auto render_nv12 = [&](BYTE* buf, DWORD len, LONG pitch, ULONG) -> HRESULT {
+        if ((size_t)len < (size_t)pitch * h * 3 / 2) {
+            return E_INVALIDARG;
+        }
+        for (uint32_t r = 0; r < h; ++r) {
+            for (uint32_t c = 0; c < w; ++c) {
+                buf[r * pitch + c] = y_at(r, c);
+            }
+        }
+        BYTE* uv = buf + pitch * h;
+        for (uint32_t r = 0; r < h / 2; ++r) {
+            for (uint32_t c = 0; c < w; c += 2) {
+                uv[r * pitch + c] = (BYTE)(0x80 + r);
+                uv[r * pitch + c + 1] = (BYTE)(0x70 + c);
+            }
+        }
+        return S_OK;
+    };
+
+    PlaceholderCache cache;
+    std::vector<BYTE> dest(w * h * 3 / 2 + 64, 0xCD);
+    CHECK(!cache.prepared());
+    CHECK(!cache.CopyTo(dest.data(), (LONG)w, dest.size()));  // not prepared: no write
+    CHECK(dest[0] == 0xCD);
+
+    CHECK(SUCCEEDED(cache.Prepare(kPixelFormatNv12, w, h, 0, render_nv12)));
+    CHECK(cache.prepared());
+    CHECK(cache.format() == kPixelFormatNv12);
+    CHECK(cache.width() == w && cache.height() == h);
+    CHECK(cache.Matches(kPixelFormatNv12, w, h, 0));
+    CHECK(!cache.Matches(kPixelFormatNv12, w, h, 1));     // rgb-mask change => re-render
+    CHECK(!cache.Matches(kPixelFormatNv12, 640, 360, 0)); // geometry change => re-render
+    CHECK(!cache.Matches(kPixelFormatBgra, w, h, 0));
+
+    // NV12 planes land at the MF 2D layout: Y at dest, UV at dest + pitch*h.
+    CHECK(cache.CopyTo(dest.data(), (LONG)w, dest.size()));
+    for (uint32_t r = 0; r < h; ++r) {
+        for (uint32_t c = 0; c < w; ++c) {
+            CHECK(dest[r * w + c] == y_at(r, c));
+        }
+    }
+    for (uint32_t r = 0; r < h / 2; ++r) {
+        for (uint32_t c = 0; c < w; c += 2) {
+            CHECK(dest[w * h + r * w + c] == (BYTE)(0x80 + r));
+            CHECK(dest[w * h + r * w + c + 1] == (BYTE)(0x70 + c));
+        }
+    }
+
+    // Wider destination pitch: rows land at the MF pitch, padding untouched.
+    const LONG wide = (LONG)(w + 4);
+    std::vector<BYTE> dest2((size_t)wide * h * 3 / 2 + 64, 0xCD);
+    CHECK(cache.CopyTo(dest2.data(), wide, dest2.size()));
+    for (uint32_t r = 0; r < h; ++r) {
+        for (uint32_t c = 0; c < w; ++c) {
+            CHECK(dest2[r * wide + c] == y_at(r, c));
+        }
+        for (LONG c = w; c < wide; ++c) {
+            CHECK(dest2[r * wide + c] == 0xCD);
+        }
+    }
+    CHECK(dest2[(size_t)wide * h] == (BYTE)0x80);
+    CHECK(dest2[(size_t)wide * h + 1] == (BYTE)0x70);
+
+    // Destination too small: refused, nothing written.
+    std::vector<BYTE> small(10, 0xCD);
+    CHECK(!cache.CopyTo(small.data(), (LONG)w, small.size()));
+    CHECK(small[0] == 0xCD);
+    CHECK(!cache.CopyTo(nullptr, (LONG)w, dest.size()));
+
+    // Failing re-render keeps the previous card intact (commit-on-success).
+    const auto render_fail = [](BYTE*, DWORD, LONG, ULONG) -> HRESULT { return E_FAIL; };
+    CHECK(FAILED(cache.Prepare(kPixelFormatNv12, 640, 360, 0, render_fail)));
+    CHECK(cache.Matches(kPixelFormatNv12, w, h, 0));
+    CHECK(cache.CopyTo(dest.data(), (LONG)w, dest.size()));
+    CHECK(dest[0] == y_at(0, 0));
+
+    // BGRA card.
+    const auto render_bgra = [&](BYTE* buf, DWORD, LONG pitch, ULONG mask) -> HRESULT {
+        for (uint32_t r = 0; r < h; ++r) {
+            for (uint32_t c = 0; c < w; ++c) {
+                const uint32_t px = (0xFF000000u | (r << 8) | c) & mask;
+                memcpy(buf + r * pitch + (size_t)c * 4, &px, 4);
+            }
+        }
+        return S_OK;
+    };
+    CHECK(SUCCEEDED(cache.Prepare(kPixelFormatBgra, w, h, 0xFFFFFFFFu, render_bgra)));
+    CHECK(cache.Matches(kPixelFormatBgra, w, h, 0xFFFFFFFFu));
+    std::vector<BYTE> dest3((size_t)w * h * 4, 0);
+    CHECK(cache.CopyTo(dest3.data(), (LONG)(w * 4), dest3.size()));
+    {
+        uint32_t px = 0;
+        memcpy(&px, dest3.data() + ((size_t)2 * w + 3) * 4, 4);
+        CHECK(px == (0xFF000000u | (2u << 8) | 3u));
+    }
+
+    // Unsupported format / zero geometry: Prepare refuses, cache stays empty.
+    PlaceholderCache bad;
+    CHECK(FAILED(bad.Prepare(0x77, w, h, 0, render_nv12)));
+    CHECK(!bad.prepared());
+    CHECK(FAILED(bad.Prepare(kPixelFormatNv12, 0, h, 0, render_nv12)));
+    CHECK(!bad.prepared());
+    CHECK(FAILED(bad.Prepare(kPixelFormatNv12, w, 0, 0, render_nv12)));
+    CHECK(!bad.prepared());
+
+    // Budget: serving a 720p NV12 placeholder must stay far below the 10 ms
+    // callback budget (it is two row-memcpy spans; ~0.1-0.3 ms expected).
+    PlaceholderCache big;
+    const uint32_t W = 1280, H = 720;
+    const auto render_720 = [&](BYTE* buf, DWORD len, LONG pitch, ULONG) -> HRESULT {
+        if ((size_t)len < (size_t)pitch * H * 3 / 2) {
+            return E_INVALIDARG;
+        }
+        memset(buf, 0x40, (size_t)pitch * H * 3 / 2);
+        return S_OK;
+    };
+    CHECK(SUCCEEDED(big.Prepare(kPixelFormatNv12, W, H, 0, render_720)));
+    std::vector<BYTE> dest4((size_t)W * H * 3 / 2 + 4096);
+    const uint64_t t0 = QpcNs();
+    CHECK(big.CopyTo(dest4.data(), (LONG)W, dest4.size()));
+    const uint64_t serveNs = QpcNs() - t0;
+    CHECK(dest4[0] == 0x40 && dest4[(size_t)W * H * 3 / 2 - 1] == 0x40);
+    std::printf("placeholder-cache: serve_720p_us=%.1f\n", serveNs / 1000.0);
+    CHECK(serveNs < 10ULL * 1000 * 1000);
+}
+
 void TestPerf() {
     TestPercentileHelpers();
     TestStagePerfSplit();
+    TestStageStaleness();
     TestStageLockStress();
+    TestPlaceholderCache();
     TestCopyPerfRingPlumbing();
+    TestReqPerfRing();
+    TestCallbackBudget();
     TestTraceGating();
 }
