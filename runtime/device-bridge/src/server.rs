@@ -4,6 +4,9 @@
 //! - **创建即安全**（ADR-012 S2/S3）：实例由 [`crate::ffi::create_named_pipe_w`]
 //!   以显式 SDDL DACL + `FILE_FLAG_FIRST_PIPE_INSTANCE`（仅首实例）+
 //!   `PIPE_REJECT_REMOTE_CLIENTS` 创建；名称被抢占 → 启动失败（拒绝降级）。
+//! - **DACL 自检**（[`spawn_server`] 同步执行）：首实例之后必须还能建实例——
+//!   显式 DACL 未授服务端自身 GRGW 时后续实例一律 ACCESS_DENIED，服务端在首个
+//!   会话结束后永久失聪（真机 2026-11-24 根因）；自检失败即拒绝启动。
 //! - **异步引擎 = tokio**（P1-2 红线）：重叠 I/O、取消与超时全部由 tokio
 //!   驱动——句柄 Drop 即取消该实例上所有未决 I/O，无手写 CancelIo。
 //! - **可靠控制 / 尽力帧分离**：控制消息（握手/格式/健康/心跳/关闭）由会话
@@ -13,11 +16,10 @@
 //!   （[`session`] 状态机）；服务端从不等待未验证的无限时长。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::Notify;
 
 use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
@@ -35,7 +37,9 @@ use media_core::prelude::FrameEnvelope;
 pub struct ServerConfig {
     /// 管道全名（如 `\\.\pipe\shutu-media-ctrl`）。
     pub pipe_name: String,
-    /// SDDL DACL（如 `D:P(A;;GRGW;;;S-1-5-80-...)`；None = 继承默认——仅测试允许）。
+    /// SDDL DACL（如 `D:P(A;;GRGW;;;<client-sid>)(A;;GRGW;;;<server-sid>)`；
+    /// None = 继承默认——仅测试允许）。必须含服务端自身 SID 的 GRGW，否则
+    /// 后续实例无法创建、[`spawn_server`] 的自检拒绝启动。
     pub sddl: Option<String>,
     /// 握手总时长上限（契约缺省 10s）。
     pub handshake_timeout: Duration,
@@ -57,6 +61,8 @@ pub struct ServerConfig {
     pub out_buf: u32,
     /// 管道输入缓冲（字节）。
     pub in_buf: u32,
+    /// 并发会话上限（M1-T6 KI-G0-2 多消费者；超出即拒——连接即断）。
+    pub max_sessions: usize,
 }
 
 impl ServerConfig {
@@ -76,6 +82,7 @@ impl ServerConfig {
             frame_queue_bytes: 32 * 1024 * 1024,
             out_buf: 4 * 1024 * 1024,
             in_buf: 1024 * 1024,
+            max_sessions: 4,
         }
     }
 
@@ -103,7 +110,13 @@ impl ServerConfig {
             })
             .or_else(|| (self.out_buf == 0).then(|| "out_buf is zero".to_string()))
             .or_else(|| (self.in_buf == 0).then(|| "in_buf is zero".to_string()));
-        zero.map_or(Ok(()), Err)
+        if let Some(msg) = zero {
+            return Err(msg);
+        }
+        if self.max_sessions == 0 {
+            return Err("max_sessions is zero".into());
+        }
+        Ok(())
     }
 
     /// 首实例 open_mode：DUPLEX + OVERLAPPED（tokio 必需）+ FIRST_PIPE_INSTANCE（S3）。
@@ -137,7 +150,8 @@ pub struct ServerMetrics {
     dropped_total: AtomicU64,
     sessions_total: AtomicU64,
     rejected_total: AtomicU64,
-    active_sessions: AtomicU8,
+    /// 当前活跃会话数（M1-T6 多会话：fetch_add/fetch_sub 维护）。
+    active_sessions: AtomicU64,
     /// 段3s 服务端写耗时累计（ns；PERF_PLAN v1.1 §4.4，仅记录）。
     frame_write_ns_total: AtomicU64,
     /// 段3s 样本数（= 实际写出帧数）。
@@ -155,7 +169,7 @@ impl ServerMetrics {
             dropped_total: self.dropped_total.load(Ordering::Relaxed),
             sessions_total: self.sessions_total.load(Ordering::Relaxed),
             rejected_total: self.rejected_total.load(Ordering::Relaxed),
-            active_sessions: u64::from(self.active_sessions.load(Ordering::Relaxed)),
+            active_sessions: self.active_sessions.load(Ordering::Relaxed),
             frame_write_ns_total: self.frame_write_ns_total.load(Ordering::Relaxed),
             frame_writes: self.frame_writes.load(Ordering::Relaxed),
             frame_write_ns_max: self.frame_write_ns_max.load(Ordering::Relaxed),
@@ -179,11 +193,14 @@ impl ServerMetrics {
 
     fn record_session_started(&self) {
         self.sessions_total.fetch_add(1, Ordering::Relaxed);
-        self.active_sessions.store(1, Ordering::SeqCst);
+        self.active_sessions.fetch_add(1, Ordering::SeqCst);
     }
 
     fn record_session_ended(&self, rejected: bool) {
-        self.active_sessions.store(0, Ordering::SeqCst);
+        if self.active_sessions.fetch_sub(1, Ordering::SeqCst) == 0 {
+            // 多退（防御：会话结束只可能配对 started；0 意味着调用序违约）。
+            self.active_sessions.store(0, Ordering::SeqCst);
+        }
         if rejected {
             self.rejected_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -268,30 +285,50 @@ impl FrameQueue {
         (inner.records.len(), inner.bytes)
     }
 
-    /// 编码并入队（DropOldest；逐出计入 dropped_total）。
+    /// 编码并入队（单队列视图；队列级测试用——生产路径走
+    /// [`PipeServerHandle::push_frame`] 的「编码一次、扇出入队」）。
     ///
     /// # Errors
     /// [`PushFrameError::Encode`] / [`PushFrameError::StaleFrame`]。
+    #[cfg(test)]
     pub(crate) fn push(
         &self,
         envelope: &FrameEnvelope,
         payload: &[u8],
         metrics: &ServerMetrics,
     ) -> Result<QueueOutcome, PushFrameError> {
+        let record = Self::encode(envelope, payload)?;
+        self.push_encoded((envelope.generation, envelope.seq), record, metrics)
+    }
+
+    /// 编码一帧（校验在此完成；失败时尚未改动任何状态）。
+    fn encode(envelope: &FrameEnvelope, payload: &[u8]) -> Result<Arc<[u8]>, PushFrameError> {
         let mut record = Vec::with_capacity(ctl::limit::RECORD_HEADER_LEN + 96 + payload.len());
         ctl::encode_frame(envelope, payload, &mut record).map_err(PushFrameError::Encode)?;
-        let key = (envelope.generation, envelope.seq);
+        Ok(Arc::from(record.as_slice()))
+    }
+
+    /// 入队一个**已编码**记录（广播扇出用：同一 `Arc` 发给每个会话队列，
+    /// 不再在注册表锁内做逐会话的整帧编码拷贝）。
+    ///
+    /// # Errors
+    /// [`PushFrameError::StaleFrame`]。
+    pub(crate) fn push_encoded(
+        &self,
+        key: (u64, u64),
+        record: Arc<[u8]>,
+        metrics: &ServerMetrics,
+    ) -> Result<QueueOutcome, PushFrameError> {
         let mut inner = Self::lock(&self.inner);
         if let Some(last) = inner.last {
-            let stale = envelope.generation < last.0
-                || (envelope.generation == last.0 && envelope.seq <= last.1);
+            let stale = key.0 < last.0 || (key.0 == last.0 && key.1 <= last.1);
             if stale {
                 return Err(PushFrameError::StaleFrame { last, got: key });
             }
         }
         let record_len = record.len() as u64;
         let mut evicted: u64 = 0;
-        inner.records.push_back(Arc::from(record.as_slice()));
+        inner.records.push_back(record);
         inner.bytes += record_len;
         while (inner.records.len() > self.max_frames || inner.bytes > self.max_bytes)
             && inner.records.len() > 1
@@ -342,7 +379,13 @@ impl FrameQueue {
 pub(crate) struct ServerShared {
     pub(crate) config: ServerConfig,
     pub(crate) metrics: ServerMetrics,
-    pub(crate) frame_queue: FrameQueue,
+    /// 活跃会话的独立帧队列注册表（M1-T6 KI-G0-2）：每会话一条
+    /// DropOldest 队列，`push_frame` 广播式入队每一队列——帧语义从
+    /// 「竞争消费」改为「每会话独立完整流」。注册/注销只在会话任务
+    /// 内（握手成功后注册、收尾注销），持锁为微秒级快照。
+    pub(crate) sessions: Mutex<Vec<Arc<FrameQueue>>>,
+    /// 全局帧单调锚 (generation, seq)（生产者违约检查；跨会话统一）。
+    pub(crate) last_frame_key: Mutex<Option<(u64, u64)>>,
     pub(crate) format: Mutex<Option<ctl::FormatAnnounce>>,
     /// 请求写任务立即发送 HEALTH / 重读格式槽。
     pub(crate) health_requested: Notify,
@@ -350,6 +393,46 @@ pub(crate) struct ServerShared {
     pub(crate) shutdown: Mutex<Option<ctl::ShutdownReason>>,
     pub(crate) shutdown_notify: Notify,
     pub(crate) started_at: Instant,
+}
+
+impl ServerShared {
+    /// HEALTH backlog 输入：所有会话队列水位之和。
+    pub(crate) fn backlog_frames(&self) -> usize {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.iter().map(|q| q.levels().0).sum()
+    }
+
+    /// 清掉注册表里已无其他持有者的队列（只剩注册表自己那份 `Arc`）。
+    ///
+    /// 会话任务在「注册队列」与「注销队列」之间 panic 时，死队列会永远留在
+    /// 注册表里（持续收到广播、虚增 HEALTH 的 backlog）——由 [`SessionEndGuard`]
+    /// 在每个会话收尾时调用。
+    fn reap_orphan_queues(&self) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.retain(|queue| Arc::strong_count(queue) > 1);
+    }
+}
+
+/// 会话收尾守卫（代码审查 2026-11-24）：无论会话任务如何结束——正常返回或
+/// panic 展开——活跃会话计数都恰好递减一次。此前计数在 `run_session(...).await`
+/// **之后**才递减，任务一旦 panic，`max_sessions` 的名额就被永久占用（四次之后
+/// 所有新连接都被当作超限拒绝），且其队列留在注册表里。
+struct SessionEndGuard {
+    shared: Arc<ServerShared>,
+    rejected: bool,
+}
+
+impl Drop for SessionEndGuard {
+    fn drop(&mut self) {
+        self.shared.metrics.record_session_ended(self.rejected);
+        self.shared.reap_orphan_queues();
+    }
 }
 
 impl ServerShared {
@@ -379,7 +462,22 @@ impl PipeServerHandle {
         self.shared.health_requested.notify_one();
     }
 
+    /// 当前已注册扇出队列的会话数（握手完成并注册后才计入；
+    /// `metrics().active_sessions` 在 accept 时即递增，早于注册）。
+    #[must_use]
+    pub fn registered_sessions(&self) -> usize {
+        self.shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
     /// 压入一帧（完整 payload；envelope 已含几何与 seq/generation）。
+    ///
+    /// 广播语义（M1-T6 KI-G0-2）：帧入队**每一个**活跃会话的独立队列；
+    /// `evicted` 为各队列 DropOldest 之和。无会话时帧按实时语义直接计入
+    /// `dropped_total`（不为未来会话缓存陈旧帧）。单调锚跨会话全局。
     ///
     /// # Errors
     /// [`PushFrameError`]。
@@ -388,9 +486,53 @@ impl PipeServerHandle {
         envelope: &FrameEnvelope,
         payload: &[u8],
     ) -> Result<QueueOutcome, PushFrameError> {
-        self.shared
-            .frame_queue
-            .push(envelope, payload, &self.shared.metrics)
+        // 编码（含输入校验）先于一切状态变更：失败的帧既不移动单调锚，也不
+        // 入队（代码审查 2026-11-24——此前坏载荷也会把锚推过去，生产者用同一
+        // (generation, seq) 重推合法载荷会被误判为 StaleFrame）。
+        let record = FrameQueue::encode(envelope, payload)?;
+        let key = (envelope.generation, envelope.seq);
+        {
+            // 全局单调检查（先于扇出——生产者违约与消费者无关）。
+            let mut last = Self::lock(&self.shared.last_frame_key);
+            if let Some(prev) = *last {
+                let stale = envelope.generation < prev.0
+                    || (envelope.generation == prev.0 && envelope.seq <= prev.1);
+                if stale {
+                    return Err(PushFrameError::StaleFrame {
+                        last: prev,
+                        got: key,
+                    });
+                }
+            }
+            *last = Some(key);
+        }
+        // 注册表锁只做一次短快照；扇出（每队列一次入队）在锁外进行，不阻塞
+        // 握手注册/注销与 HEALTH 的 backlog 读取。快照之后才注销的队列会收到
+        // 这一帧但无人读取——有界且无害。
+        let queues: Vec<Arc<FrameQueue>> = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if queues.is_empty() {
+            self.shared.metrics.record_dropped(1);
+            return Ok(QueueOutcome {
+                backlog_frames: 0,
+                evicted: 0,
+            });
+        }
+        let mut total_evicted: u64 = 0;
+        let mut backlog = 0;
+        for queue in &queues {
+            let outcome = queue.push_encoded(key, Arc::clone(&record), &self.shared.metrics)?;
+            total_evicted += outcome.evicted;
+            backlog = backlog.max(outcome.backlog_frames);
+        }
+        Ok(QueueOutcome {
+            backlog_frames: backlog,
+            evicted: total_evicted,
+        })
     }
 
     /// 指标快照。
@@ -413,10 +555,14 @@ impl PipeServerHandle {
 
 /// 启动服务端（accept 循环任务 + 句柄）。须在 tokio 运行时内调用。
 ///
-/// 名称被抢占（S3 → ERROR_ACCESS_DENIED）或运行时无 IO driver → 立即失败。
+/// 启动即完成两项**同步**检查，失败直接返回、不进入后台任务（后台失败会被
+/// 调用方的「等首会话」循环掩盖成一句不相干的超时——真机 2026-11-24 实证）：
+/// - 首实例以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建：名称已被占用（S3 抢占）
+///   即拒绝启动，不得降级；
+/// - DACL 自检 [`probe_next_instance`]。
 ///
 /// # Errors
-/// 配置非法 / 首实例创建失败。
+/// 配置非法 / 名称被占用 / DACL 自检失败 / 运行时无 IO driver。
 pub fn spawn_server(
     config: ServerConfig,
 ) -> Result<
@@ -429,61 +575,138 @@ pub fn spawn_server(
     config
         .validate()
         .map_err(|e| format!("invalid config: {e}"))?;
-    let queue = FrameQueue::new(config.frame_queue_frames, config.frame_queue_bytes);
+    let first = create_pipe_instance(&config, ServerConfig::first_instance_open_mode())
+        .map_err(|e| match e.code {
+            ERROR_ACCESS_DENIED => format!(
+                "pipe name '{}' is already in use — refusing to start (first-instance check, ADR-012 S3)",
+                config.pipe_name
+            ),
+            _ => format!("CreateNamedPipeW(first instance): {e}"),
+        })
+        .and_then(|handle| {
+            ffi::pipe_handle_to_tokio_server(handle).map_err(|e| format!("tokio register: {e}"))
+        })?;
+    probe_next_instance(&config)?;
     let shared = Arc::new(ServerShared {
         config,
         metrics: ServerMetrics::default(),
-        frame_queue: queue,
+        sessions: Mutex::new(Vec::new()),
+        last_frame_key: Mutex::new(None),
         format: Mutex::new(None),
         health_requested: Notify::new(),
         shutdown: Mutex::new(None),
         shutdown_notify: Notify::new(),
         started_at: Instant::now(),
     });
-    let join = tokio::spawn(accept_loop(shared.clone()));
+    let join = tokio::spawn(accept_loop(shared.clone(), first));
     Ok((PipeServerHandle { shared }, join))
 }
 
-/// accept 循环：创建实例 → 等连接 → 派生会话 → 下一实例。
+/// accept 循环 create/connect 连续失败时的退避：初值与上限（持续失败时日志
+/// 速率 ≤0.5 行/s，而不是固定 100ms 的风暴）。
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Win32 `ERROR_ACCESS_DENIED`。
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+/// 创建一个管道实例的原始句柄（首实例 / 后续实例 / 启动自检共用）。
+fn create_pipe_instance(
+    cfg: &ServerConfig,
+    open_mode: u32,
+) -> Result<std::os::windows::io::OwnedHandle, ffi::FfiError> {
+    ffi::create_named_pipe_w(
+        &cfg.pipe_name,
+        open_mode,
+        ServerConfig::pipe_mode(),
+        PIPE_UNLIMITED_INSTANCES, // 名称级实例上限；活跃会话数由 max_sessions 限制
+        cfg.out_buf,
+        cfg.in_buf,
+        cfg.sddl.as_deref(),
+    )
+}
+
+/// 启动自检：在配置的 DACL 下，服务端必须能创建「首实例之后的实例」。
 ///
-/// 单活跃会话约束（M2-T1 单消费者）：多余连接立即关闭（未握手通道无法
-/// 携带 ERROR 语义，以「连接即断」呈现；重试由客户端负责）。
-async fn accept_loop(shared: Arc<ServerShared>) -> Result<(), String> {
-    let cfg = &shared.config;
-    let mut first = true;
+/// 显式保护 DACL（`D:P`）只授客户端身份时，后续实例的 CreateNamedPipeW 对
+/// 服务端自身返回 ACCESS_DENIED（真机 2026-11-24 实测）。内核按新实例句柄申请的
+/// **完整**权限校验（PIPE_ACCESS_DUPLEX ⇒ GENERIC_READ|GENERIC_WRITE），所以
+/// 服务端自身 SID 需要 `GRGW`——其中已含 FILE_CREATE_PIPE_INSTANCE（0x4），
+/// 而仅授 0x4 **不够**（见 `server_ace_with_create_instance_bit_alone_is_not_enough`；
+/// 充分性见 `protected_dacl_with_server_ace_serves_session_churn`）。
+///
+/// 探针走**独立的探针管道名 + 同一份 SDDL**（DACL 与管道名无关，访问检查结果
+/// 相同），而不是在真实管道上「建一个再丢」：后者的微秒级窗口会被正处于
+/// 重连循环的客户端撞上（集成测试 perf_scenarios 实测约 1/8——客户端连上随即
+/// 被关闭的实例，写 HELLO 得 ERROR_NO_DATA 后退出）。探针句柄在函数内全部关闭。
+fn probe_next_instance(cfg: &ServerConfig) -> Result<(), String> {
+    let probe = ServerConfig {
+        pipe_name: format!("{}-selfcheck-{}", cfg.pipe_name, std::process::id()),
+        ..cfg.clone()
+    };
+    let first = create_pipe_instance(&probe, ServerConfig::first_instance_open_mode())
+        .map_err(|e| format!("pipe DACL self-check failed: cannot create probe pipe ({e})"))?;
+    let second = create_pipe_instance(&probe, ServerConfig::next_instance_open_mode());
+    drop(first);
+    match second {
+        Ok(handle) => {
+            drop(handle);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "pipe DACL self-check failed: this server cannot create a second instance of '{}' ({e}). \
+             With an explicit --sddl, grant the server's own SID GENERIC_READ|GENERIC_WRITE \
+             (SDDL GRGW; it carries FILE_CREATE_PIPE_INSTANCE 0x4 — that bit alone is not enough). \
+             Otherwise no client can connect once the first session ends.",
+            cfg.pipe_name
+        )),
+    }
+}
+
+/// 下一监听实例（非 FIRST）。create/register 的瞬时失败按退避重试且原因显形；
+/// shutdown 期间返回 `None`。（确定性的配置错误已由 [`spawn_server`] 的同步
+/// 自检拦截，这里只剩运行期故障。）
+async fn next_listener(
+    shared: &Arc<ServerShared>,
+    retry_delay: &mut Duration,
+) -> Option<tokio::net::windows::named_pipe::NamedPipeServer> {
     loop {
         if shared.is_shutdown() {
-            return Ok(());
+            return None;
         }
-        let open_mode = if first {
-            ServerConfig::first_instance_open_mode()
-        } else {
-            ServerConfig::next_instance_open_mode()
-        };
-        let created = ffi::create_named_pipe_w(
-            &cfg.pipe_name,
-            open_mode,
-            ServerConfig::pipe_mode(),
-            PIPE_UNLIMITED_INSTANCES, // 实例总数（首实例声明的 nMaxInstances 是名称级上限；活跃会话由 CAS 限 1）
-            cfg.out_buf,
-            cfg.in_buf,
-            cfg.sddl.as_deref(),
-        )
-        .map_err(|e| format!("CreateNamedPipeW: {e}"))
-        .and_then(|handle| {
-            ffi::pipe_handle_to_tokio_server(handle).map_err(|e| format!("tokio register: {e}"))
-        });
-        let server = match created {
-            Ok(s) => s,
+        let created = create_pipe_instance(&shared.config, ServerConfig::next_instance_open_mode())
+            .map_err(|e| format!("CreateNamedPipeW: {e}"))
+            .and_then(|handle| {
+                ffi::pipe_handle_to_tokio_server(handle).map_err(|e| format!("tokio register: {e}"))
+            });
+        match created {
+            Ok(server) => return Some(server),
             Err(e) => {
                 if shared.is_shutdown() {
-                    return Ok(());
+                    return None;
                 }
-                return Err(e);
+                eprintln!(
+                    "[device-bridge] accept: next instance failed: {e} — retry in {}ms",
+                    retry_delay.as_millis()
+                );
+                tokio::time::sleep(*retry_delay).await;
+                *retry_delay = (*retry_delay * 2).min(MAX_RETRY_DELAY);
             }
-        };
-        first = false;
+        }
+    }
+}
 
+/// accept 循环：等连接 → 派生会话 → 下一实例。
+///
+/// 多会话（M1-T6 KI-G0-2）：每个连接派生独立会话任务，帧经各自队列
+/// 广播；活跃数超 [`ServerConfig::max_sessions`] 的多余连接立即关闭
+/// （未握手通道无法携带 ERROR 语义，以「连接即断」呈现；重试由客户端负责）。
+async fn accept_loop(
+    shared: Arc<ServerShared>,
+    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+) -> Result<(), String> {
+    let mut retry_delay = INITIAL_RETRY_DELAY;
+    loop {
         // 等待客户端连接（shutdown 可中断等待；drop 句柄即取消未决 connect）
         let connected = tokio::select! {
             r = server.connect() => Some(r),
@@ -493,41 +716,62 @@ async fn accept_loop(shared: Arc<ServerShared>) -> Result<(), String> {
             drop(server);
             return Ok(());
         };
-        if let Err(e) = result {
-            if shared.is_shutdown() {
-                return Ok(());
-            }
-            return Err(format!("pipe connect: {e}"));
-        }
+        match result {
+            Ok(()) => {
+                retry_delay = INITIAL_RETRY_DELAY;
 
-        // 单会话上限：CAS 失败 → 拒绝（计数 rejected 后立即关闭连接）
-        let claimed = shared
-            .metrics
-            .active_sessions
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-        if !claimed {
-            shared
-                .metrics
-                .rejected_total
-                .fetch_add(1, Ordering::Relaxed);
-            reject_second_session(server).await;
-            continue;
-        }
-        shared.metrics.record_session_started();
-
-        let session_shared = shared.clone();
-        tokio::spawn(async move {
-            let outcome = run_session(server, session_shared.clone()).await;
-            let rejected = matches!(outcome, SessionOutcome::ProtocolViolation(_));
-            session_shared.metrics.record_session_ended(rejected);
-            match outcome {
-                SessionOutcome::Graceful => {}
-                SessionOutcome::ProtocolViolation(err) | SessionOutcome::IoError(err) => {
-                    eprintln!("[device-bridge] session ended: {err}");
+                // 会话上限（M1-T6 KI-G0-2 多消费者；默认 4）：超限即拒绝
+                // （连接即断——未握手通道无法携带 ERROR 语义；重试由客户端负责）。
+                let over_cap = shared.metrics.active_sessions.load(Ordering::SeqCst)
+                    >= u64::try_from(shared.config.max_sessions).unwrap_or(u64::MAX);
+                if over_cap {
+                    shared
+                        .metrics
+                        .rejected_total
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    shared.metrics.record_session_started();
+                    let session_shared = shared.clone();
+                    tokio::spawn(async move {
+                        // 守卫先建立：run_session panic 展开时 Drop 仍会执行。
+                        let mut guard = SessionEndGuard {
+                            shared: session_shared.clone(),
+                            rejected: false,
+                        };
+                        let outcome = run_session(server, session_shared.clone()).await;
+                        guard.rejected = matches!(outcome, SessionOutcome::ProtocolViolation(_));
+                        match outcome {
+                            SessionOutcome::Graceful => {}
+                            SessionOutcome::ProtocolViolation(err)
+                            | SessionOutcome::IoError(err) => {
+                                eprintln!("[device-bridge] session ended: {err}");
+                            }
+                        }
+                        drop(guard);
+                    });
                 }
             }
-        });
+            Err(e) => {
+                if shared.is_shutdown() {
+                    drop(server);
+                    return Ok(());
+                }
+                // connect 瞬时失败不退场——丢弃该句柄、退避后重建。
+                eprintln!(
+                    "[device-bridge] accept: connect failed: {e} — recreate in {}ms",
+                    retry_delay.as_millis()
+                );
+                drop(server);
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
+            }
+        }
+
+        // 下一监听实例（旧句柄在此被替换/丢弃）
+        let Some(next) = next_listener(&shared, &mut retry_delay).await else {
+            return Ok(());
+        };
+        server = next;
     }
 }
 
@@ -538,11 +782,6 @@ async fn wait_shutdown(shared: &ServerShared) {
         return;
     }
     notified.await;
-}
-
-/// 拒绝第二个会话：立即关闭连接（客户端见 EOF）。
-async fn reject_second_session(server: NamedPipeServer) {
-    drop(server);
 }
 
 #[cfg(test)]
@@ -1273,5 +1512,481 @@ mod tests {
         cfg = test_config("x");
         cfg.pipe_name = String::new();
         assert!(cfg.validate().is_err());
+        cfg = test_config("x");
+        cfg.max_sessions = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    /// KI-G0-2 单元级证明（M1-T6 多会话扇出）：两个客户端同时握手并消费，
+    /// 同一批帧双方都完整收到（广播语义，非竞争消费），delivered 按
+    /// 「每会话每帧一条」计账。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_sessions_both_receive_frames() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-dual-{}", std::process::id());
+        let (handle, join) =
+            spawn_server(test_config(&name)).unwrap_or_else(|e| panic!("spawn: {e:?}"));
+        let mut pipe_a = test_connect(&name).await;
+        do_handshake(&mut pipe_a).await;
+        let mut pipe_b = test_connect(&name).await;
+        do_handshake(&mut pipe_b).await;
+        // 双方各消费初始 HEALTH
+        for pipe in [&mut pipe_a, &mut pipe_b] {
+            match read_wire(pipe).await {
+                TestRecord::Control(ctl::ControlMessage::Health(_)) => {}
+                other => panic!("expected HEALTH, got {other:?}"),
+            }
+        }
+        assert_eq!(handle.metrics().active_sessions, 2);
+
+        // 压 3 帧（NV12 4x4）
+        for seq in 1..=3u64 {
+            let env = media_core::prelude::FrameEnvelope {
+                seq,
+                generation: 1,
+                pts_ns: seq * 33_333_333,
+                duration_ns: 33_333_333,
+                graph_version: 1,
+                format: media_core::prelude::EnvelopePixelFormat::Nv12,
+                width: 4,
+                height: 4,
+                planes: [
+                    media_core::prelude::PlaneLayout {
+                        stride: 4,
+                        offset: 0,
+                    },
+                    media_core::prelude::PlaneLayout {
+                        stride: 4,
+                        offset: 16,
+                    },
+                    media_core::prelude::PlaneLayout::ZERO,
+                    media_core::prelude::PlaneLayout::ZERO,
+                ],
+                payload_len: 24,
+            };
+            let payload: Vec<u8> = (0..24).map(|i| (i * seq as u8).wrapping_add(1)).collect();
+            handle
+                .push_frame(&env, &payload)
+                .unwrap_or_else(|e| panic!("push {seq}: {e:?}"));
+        }
+
+        // 双方都必须完整收到 3 帧（广播，非轮流分配）
+        for pipe in [&mut pipe_a, &mut pipe_b] {
+            for seq in 1..=3u64 {
+                match read_wire(pipe).await {
+                    TestRecord::Frame { envelope, payload } => {
+                        assert_eq!(envelope.seq, seq, "每会话独立序号流");
+                        assert_eq!(payload.len(), 24);
+                    }
+                    TestRecord::Control(_) => {} // 其他控制消息（HEARTBEAT 等）跳过
+                }
+            }
+        }
+        assert_eq!(
+            handle.metrics().delivered_total,
+            6,
+            "delivered = 每会话每帧一条（3 帧 × 2 会话）"
+        );
+        assert_eq!(handle.metrics().dropped_total, 0);
+
+        handle.shutdown(ctl::ShutdownReason::Normal).await;
+        join.await
+            .unwrap_or_else(|e| panic!("join: {e:?}"))
+            .unwrap_or_else(|e| panic!("accept loop ok: {e:?}"));
+    }
+
+    /// 会话死亡（对端断开）后服务端必须能再次接受新连接。
+    ///
+    /// 真机事故回归（2026-11-24 trace 取证）：41108 唯一会话 10:39:04 死亡
+    /// （相机应用自动暂停 → Frame Server 停源实例 → 服务端 write failed）
+    /// 之后监听随之消失，后续客户端 29 分钟 err=2（ERROR_FILE_NOT_FOUND）。
+    /// 旧实现未覆盖「会话死亡 → 再接受」路径。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reaccepts_new_client_after_session_ends() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-reaccept-{}", std::process::id());
+        let (handle, join) =
+            spawn_server(test_config(&name)).unwrap_or_else(|e| panic!("spawn: {e:?}"));
+
+        let small_frame = |seq: u64| -> (media_core::prelude::FrameEnvelope, Vec<u8>) {
+            let env = media_core::prelude::FrameEnvelope {
+                seq,
+                generation: 1,
+                pts_ns: seq * 33_333_333,
+                duration_ns: 33_333_333,
+                graph_version: 1,
+                format: media_core::prelude::EnvelopePixelFormat::Nv12,
+                width: 4,
+                height: 4,
+                planes: [
+                    media_core::prelude::PlaneLayout {
+                        stride: 4,
+                        offset: 0,
+                    },
+                    media_core::prelude::PlaneLayout {
+                        stride: 4,
+                        offset: 16,
+                    },
+                    media_core::prelude::PlaneLayout::ZERO,
+                    media_core::prelude::PlaneLayout::ZERO,
+                ],
+                payload_len: 24,
+            };
+            (env, vec![seq as u8; 24])
+        };
+
+        // 会话 A：握手 → 收 1 帧 → 硬断开（等价于相机应用暂停杀会话）
+        {
+            let mut pipe_a = test_connect(&name).await;
+            do_handshake(&mut pipe_a).await;
+            loop {
+                match read_wire(&mut pipe_a).await {
+                    TestRecord::Control(ctl::ControlMessage::Health(_)) => break,
+                    TestRecord::Control(_) => {}
+                    TestRecord::Frame { .. } => panic!("帧先于 HEALTH"),
+                }
+            }
+            let (env, payload) = small_frame(1);
+            handle
+                .push_frame(&env, &payload)
+                .unwrap_or_else(|e| panic!("push A: {e:?}"));
+            loop {
+                match read_wire(&mut pipe_a).await {
+                    TestRecord::Frame { envelope, payload } => {
+                        assert_eq!(envelope.seq, 1);
+                        assert_eq!(payload.len(), 24);
+                        break;
+                    }
+                    TestRecord::Control(_) => {}
+                }
+            }
+            // drop = 管道句柄关闭（服务端 write 将失败）
+        }
+
+        // 等服务端会话任务收尾归零
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while handle.metrics().active_sessions != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "会话 A 未在 2s 内结束"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 会话 B：必须能重新连接（真机此处持续 err=2 = 监听已死）
+        let mut pipe_b = test_connect(&name).await;
+        do_handshake(&mut pipe_b).await;
+        loop {
+            match read_wire(&mut pipe_b).await {
+                TestRecord::Control(ctl::ControlMessage::Health(_)) => break,
+                TestRecord::Control(_) => {}
+                TestRecord::Frame { .. } => panic!("帧先于 HEALTH"),
+            }
+        }
+        let (env, payload) = small_frame(2);
+        handle
+            .push_frame(&env, &payload)
+            .unwrap_or_else(|e| panic!("push B: {e:?}"));
+        loop {
+            match read_wire(&mut pipe_b).await {
+                TestRecord::Frame { envelope, payload } => {
+                    assert_eq!(envelope.seq, 2, "新会话必须收到新帧");
+                    assert_eq!(payload.len(), 24);
+                    break;
+                }
+                TestRecord::Control(_) => {}
+            }
+        }
+
+        handle.shutdown(ctl::ShutdownReason::Normal).await;
+        join.await
+            .unwrap_or_else(|e| panic!("join: {e:?}"))
+            .unwrap_or_else(|e| panic!("accept loop ok: {e:?}"));
+    }
+
+    /// 启动自检（真机 2026-11-24 根因）：显式保护 DACL 若未授予服务端自身
+    /// FILE_CREATE_PIPE_INSTANCE，首实例之后的实例一律 ACCESS_DENIED——服务端在
+    /// 首个会话结束后永久失聪（11-17 与 11-24 两次客户端 err=2 风暴同源）。
+    /// `spawn_server` 必须**同步**拒绝启动并给出可操作错误：错误若经 JoinHandle
+    /// 异步浮现，bin 的「等首会话」循环会把它变成一句不相干的超时（真机实证）。
+    ///
+    /// DACL 只授 LocalService：任何以普通用户/提升管理员/SYSTEM 运行的测试进程
+    /// 令牌都不在其中（负向结果与运行身份无关）。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_fails_fast_when_dacl_lacks_server_create_instance() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-dacl-neg-{}", std::process::id());
+        let mut cfg = test_config(&name);
+        cfg.sddl = Some("D:P(A;;GA;;;LS)".to_string()); // 仅客户端身份，无服务端自身
+        let msg = match spawn_server(cfg) {
+            Ok(_) => panic!("DACL 缺服务端 ACE 时不得成功启动"),
+            Err(m) => m,
+        };
+        assert!(
+            msg.contains("FILE_CREATE_PIPE_INSTANCE"),
+            "错误须指明缺的权限位: {msg}"
+        );
+    }
+
+    /// S3 抢占防护回归：同名服务端已在监听时，第二个 `spawn_server` 必须同步
+    /// 拒绝（FIRST_PIPE_INSTANCE → ACCESS_DENIED），不得降级为连接既有实例，
+    /// 也不得在后台无限重试成「看似在跑」。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_refuses_when_pipe_name_is_already_in_use() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-squat-{}", std::process::id());
+        let (first, join_first) =
+            spawn_server(test_config(&name)).unwrap_or_else(|e| panic!("first: {e:?}"));
+        let msg = match spawn_server(test_config(&name)) {
+            Ok(_) => panic!("同名第二服务端不得启动"),
+            Err(m) => m,
+        };
+        assert!(
+            msg.contains("already in use"),
+            "错误须指明名称已被占用: {msg}"
+        );
+        first.shutdown(ctl::ShutdownReason::Normal).await;
+        join_first
+            .await
+            .unwrap_or_else(|e| panic!("join: {e:?}"))
+            .unwrap_or_else(|e| panic!("accept loop ok: {e:?}"));
+    }
+
+    /// 补正的充分性：DACL = 客户端身份（LocalService）+ **服务端自身 SID 的 GRGW**。
+    /// 此配置下后续实例必须可建，会话 A 结束后会话 B 必须可接入——即 ADR-012 S2
+    /// 「仅授客户端身份」的 DACL 需要补上服务端自身这一条。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn protected_dacl_with_server_ace_serves_session_churn() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-dacl-pos-{}", std::process::id());
+        let sid = ffi::process_sid_string(std::process::id())
+            .unwrap_or_else(|e| panic!("own sid: {e:?}"));
+        let mut cfg = test_config(&name);
+        cfg.sddl = Some(format!("D:P(A;;GA;;;LS)(A;;GRGW;;;{sid})"));
+        let (handle, join) = spawn_server(cfg).unwrap_or_else(|e| panic!("spawn: {e:?}"));
+
+        // 会话 A：握手 → 收初始 HEALTH → 断开
+        let mut pipe_a = test_connect(&name).await;
+        do_handshake(&mut pipe_a).await;
+        loop {
+            match read_wire(&mut pipe_a).await {
+                TestRecord::Control(ctl::ControlMessage::Health(_)) => break,
+                TestRecord::Control(_) => {}
+                TestRecord::Frame { .. } => panic!("帧先于 HEALTH"),
+            }
+        }
+        drop(pipe_a);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while handle.metrics().active_sessions != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "会话 A 未在 2s 内结束"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 会话 B：后续实例可建 ⇒ 可再次接入
+        let mut pipe_b = test_connect(&name).await;
+        do_handshake(&mut pipe_b).await;
+        loop {
+            match read_wire(&mut pipe_b).await {
+                TestRecord::Control(ctl::ControlMessage::Health(_)) => break,
+                TestRecord::Control(_) => {}
+                TestRecord::Frame { .. } => panic!("帧先于 HEALTH"),
+            }
+        }
+
+        handle.shutdown(ctl::ShutdownReason::Normal).await;
+        join.await
+            .unwrap_or_else(|e| panic!("join: {e:?}"))
+            .unwrap_or_else(|e| panic!("accept loop ok: {e:?}"));
+    }
+
+    /// OS 行为固化（真机 2026-11-24 纠错）：服务端自身**仅**得 `0x4`
+    /// （FILE_CREATE_PIPE_INSTANCE）**不够**——创建后续实例时内核按该句柄申请的
+    /// 完整权限（PIPE_ACCESS_DUPLEX ⇒ FILE_GENERIC_READ|FILE_GENERIC_WRITE）校验。
+    /// 服务端自身需要 GRGW（其中已含 0x4）。此前「0x4 单条 ACE 即足够」的单元
+    /// 结论是假阳性（同 SID 的另一条读写 ACE 补齐了其余位），被真机自检推翻。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_ace_with_create_instance_bit_alone_is_not_enough() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-dacl-4only-{}", std::process::id());
+        let sid = ffi::process_sid_string(std::process::id())
+            .unwrap_or_else(|e| panic!("own sid: {e:?}"));
+        let mut cfg = test_config(&name);
+        cfg.sddl = Some(format!("D:P(A;;GA;;;LS)(A;;0x4;;;{sid})"));
+        let msg = match spawn_server(cfg) {
+            Ok(_) => panic!("仅 0x4 的服务端 ACE 不应通过自检（与真机结果矛盾）"),
+            Err(m) => m,
+        };
+        assert!(
+            msg.contains("FILE_CREATE_PIPE_INSTANCE"),
+            "错误须指明权限位: {msg}"
+        );
+    }
+
+    /// 编码失败（输入违约）不得推进全局单调锚（代码审查发现 2026-11-24）：
+    /// 生产者推一帧坏载荷得到 `Encode` 后，用同一 (generation, seq) 重推合法
+    /// 载荷必须被接受，而不是因锚已前移被误判为 `StaleFrame`——没有任何会话
+    /// 收到过那一帧，锚没有理由移动。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn encode_failure_does_not_advance_the_monotonic_anchor() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-anchor-{}", std::process::id());
+        let (handle, join) =
+            spawn_server(test_config(&name)).unwrap_or_else(|e| panic!("spawn: {e:?}"));
+
+        let frame = |seq: u64| -> FrameEnvelope {
+            FrameEnvelope {
+                seq,
+                generation: 1,
+                pts_ns: seq * 33_333_333,
+                duration_ns: 33_333_333,
+                graph_version: 1,
+                format: media_core::prelude::EnvelopePixelFormat::Nv12,
+                width: 4,
+                height: 4,
+                planes: [
+                    media_core::prelude::PlaneLayout {
+                        stride: 4,
+                        offset: 0,
+                    },
+                    media_core::prelude::PlaneLayout {
+                        stride: 4,
+                        offset: 16,
+                    },
+                    media_core::prelude::PlaneLayout::ZERO,
+                    media_core::prelude::PlaneLayout::ZERO,
+                ],
+                payload_len: 24,
+            }
+        };
+        let payload = [0x5Au8; 24];
+
+        handle
+            .push_frame(&frame(1), &payload)
+            .unwrap_or_else(|e| panic!("push seq1: {e:?}"));
+        let bad = match handle.push_frame(&frame(2), &payload[..payload.len() - 1]) {
+            Err(e) => e,
+            Ok(_) => panic!("载荷长度不符必须报 Encode"),
+        };
+        assert!(matches!(bad, PushFrameError::Encode(_)), "{bad:?}");
+        handle
+            .push_frame(&frame(2), &payload)
+            .unwrap_or_else(|e| panic!("同一 (gen,seq) 的合法重推被拒: {e:?}"));
+
+        handle.shutdown(ctl::ShutdownReason::Normal).await;
+        join.await
+            .unwrap_or_else(|e| panic!("join: {e:?}"))
+            .unwrap_or_else(|e| panic!("accept loop ok: {e:?}"));
+    }
+
+    /// 孤儿队列回收（代码审查 2026-11-24）：注册表里只剩自己那份 `Arc` 的队列
+    /// 必须被清掉；仍被会话持有的队列必须保留。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reap_removes_only_orphan_queues() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-reap-{}", std::process::id());
+        let (handle, join) =
+            spawn_server(test_config(&name)).unwrap_or_else(|e| panic!("spawn: {e:?}"));
+
+        let live = Arc::new(FrameQueue::new(4, 1024));
+        {
+            let mut sessions = handle
+                .shared
+                .sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            sessions.push(live.clone());
+            sessions.push(Arc::new(FrameQueue::new(4, 1024))); // 孤儿：无其他持有者
+        }
+        assert_eq!(handle.registered_sessions(), 2);
+
+        handle.shared.reap_orphan_queues();
+
+        assert_eq!(
+            handle.registered_sessions(),
+            1,
+            "孤儿队列被清、存活队列保留"
+        );
+        {
+            let remaining = handle
+                .shared
+                .sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert!(Arc::ptr_eq(&remaining[0], &live));
+        }
+        // 测试夹具清理：移除人为放入的队列再关停。
+        handle
+            .shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        handle.shutdown(ctl::ShutdownReason::Normal).await;
+        join.await
+            .unwrap_or_else(|e| panic!("join: {e:?}"))
+            .unwrap_or_else(|e| panic!("accept loop ok: {e:?}"));
+    }
+
+    /// 超过 max_sessions 的多余连接被立即拒绝（EOF），既有会话不受影响。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn max_sessions_rejects_excess() {
+        let name = format!("\\\\.\\pipe\\shutu-t6-cap-{}", std::process::id());
+        let cfg = ServerConfig {
+            max_sessions: 1,
+            ..test_config(&name)
+        };
+        let (handle, join) = spawn_server(cfg).unwrap_or_else(|e| panic!("spawn: {e:?}"));
+        let mut pipe_a = test_connect(&name).await;
+        do_handshake(&mut pipe_a).await;
+        // 第二个客户端：连接 → 超上限 → 立即 EOF
+        let mut pipe_b = test_connect(&name).await;
+        let mut buf = [0u8; 8];
+        let r = tokio::time::timeout(Duration::from_millis(1500), pipe_b.read(&mut buf)).await;
+        match r {
+            Ok(Ok(0)) | Ok(Err(_)) => {} // EOF 或断连错误都算拒绝
+            Ok(Ok(n)) => panic!("超上限连接不应收到数据（收到 {n} 字节）"),
+            Err(_) => panic!("超上限连接未在 1.5s 内被拒绝"),
+        }
+        assert_eq!(handle.metrics().rejected_total, 1);
+        // 既有会话仍可正常收帧
+        let env = media_core::prelude::FrameEnvelope {
+            seq: 1,
+            generation: 1,
+            pts_ns: 33_333_333,
+            duration_ns: 33_333_333,
+            graph_version: 1,
+            format: media_core::prelude::EnvelopePixelFormat::Nv12,
+            width: 4,
+            height: 4,
+            planes: [
+                media_core::prelude::PlaneLayout {
+                    stride: 4,
+                    offset: 0,
+                },
+                media_core::prelude::PlaneLayout {
+                    stride: 4,
+                    offset: 16,
+                },
+                media_core::prelude::PlaneLayout::ZERO,
+                media_core::prelude::PlaneLayout::ZERO,
+            ],
+            payload_len: 24,
+        };
+        handle
+            .push_frame(&env, &[0u8; 24])
+            .unwrap_or_else(|e| panic!("push: {e:?}"));
+        // drain 控制消息直到收到该帧
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        let mut got_frame = false;
+        while !got_frame && std::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(300), read_wire(&mut pipe_a)).await {
+                Ok(TestRecord::Frame { envelope, .. }) => {
+                    assert_eq!(envelope.seq, 1);
+                    got_frame = true;
+                }
+                Ok(TestRecord::Control(_)) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(got_frame, "既有会话必须继续收帧");
+        handle.shutdown(ctl::ShutdownReason::Normal).await;
+        join.await
+            .unwrap_or_else(|e| panic!("join: {e:?}"))
+            .unwrap_or_else(|e| panic!("accept loop ok: {e:?}"));
     }
 }

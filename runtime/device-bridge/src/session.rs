@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::control as ctl;
 use crate::ffi;
-use crate::server::ServerShared;
+use crate::server::{FrameQueue, ServerShared};
 
 /// 会话结束原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +60,18 @@ pub(crate) async fn run_session(
         return e;
     }
 
-    // 握手成功后即时通告格式 + HEALTH(Serving)
+    // 握手成功 → 注册本会话的独立帧队列（M1-T6 KI-G0-2 广播扇出的目标；
+    // 先于 announce_initial，保证随后 HEALTH 的 backlog 已含本会话）→ 通告。
+    let frame_queue = Arc::new(FrameQueue::new(
+        shared.config.frame_queue_frames,
+        shared.config.frame_queue_bytes,
+    ));
+    {
+        let mut sessions = shared.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.push(frame_queue.clone());
+    }
     if let Err(e) = announce_initial(&mut writer, &shared).await {
+        unregister_queue(&shared, &frame_queue);
         return e;
     }
 
@@ -80,9 +90,10 @@ pub(crate) async fn run_session(
         }
     });
     let closed_for_final = closed.clone();
+    let writer_queue = frame_queue.clone();
     let writer_task = tokio::spawn({
         let shared = shared.clone();
-        async move { write_loop(writer, &shared, error_rx, closed).await }
+        async move { write_loop(writer, &shared, error_rx, closed, writer_queue).await }
     });
 
     let reader_outcome = reader_task
@@ -93,6 +104,9 @@ pub(crate) async fn run_session(
     let writer_outcome = writer_task
         .await
         .unwrap_or_else(|e| SessionOutcome::IoError(format!("writer task panicked: {e}")));
+
+    // 注销本会话队列（此后 push_frame 不再向其扇出）。
+    unregister_queue(&shared, &frame_queue);
 
     // 违约优先于优雅（指标按最严格事实记录）
     if matches!(reader_outcome, SessionOutcome::ProtocolViolation(_)) {
@@ -223,9 +237,9 @@ async fn announce_initial(
     .await
 }
 
-/// 当前 HEALTH 快照。
+/// 当前 HEALTH 快照（backlog = 全部会话队列水位之和）。
 fn health_now(shared: &ServerShared) -> ctl::Health {
-    let (backlog, _) = shared.frame_queue.levels();
+    let backlog = shared.backlog_frames();
     let snap = shared.metrics.snapshot();
     ctl::Health {
         state: ctl::HealthState::Serving,
@@ -233,6 +247,14 @@ fn health_now(shared: &ServerShared) -> ctl::Health {
         dropped_total: snap.dropped_total,
         delivered_total: snap.delivered_total,
         uptime_ms: u64::try_from(shared.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+/// 按指针身份从注册表移除会话队列（幂等；只在会话任务内调用）。
+fn unregister_queue(shared: &Arc<ServerShared>, queue: &Arc<FrameQueue>) {
+    let mut sessions = shared.sessions.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(pos) = sessions.iter().position(|q| Arc::ptr_eq(q, queue)) {
+        sessions.swap_remove(pos);
     }
 }
 
@@ -339,11 +361,13 @@ async fn read_loop(
 }
 
 /// 写循环：ERROR（最高优先）→ SHUTDOWN → 格式/健康 → 帧 → 心跳。
+/// 帧来源 = 本会话独立队列（`queue`；由 push_frame 广播入队）。
 async fn write_loop(
     mut writer: WriteHalf<NamedPipeServer>,
     shared: &Arc<ServerShared>,
     mut error_rx: mpsc::Receiver<ctl::ErrorMsg>,
     closed: Arc<Notify>,
+    queue: Arc<FrameQueue>,
 ) -> SessionOutcome {
     let write_timeout = shared.config.record_read_timeout;
     let mut heartbeat = tokio::time::interval(shared.config.heartbeat_interval);
@@ -426,7 +450,7 @@ async fn write_loop(
                     return SessionOutcome::IoError("write HEALTH failed".into());
                 }
             }
-            frame = shared.frame_queue.pop() => {
+            frame = queue.pop() => {
                 // 段3s 服务端写耗时（PERF_PLAN v1.1 §4.4；仅记录）
                 let t_write_start = crate::ffi::qpc_now_ns().unwrap_or(0);
                 if write_bounded(&mut writer, &frame, write_deadline).await.is_err() {

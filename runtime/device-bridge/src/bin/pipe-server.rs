@@ -194,9 +194,11 @@ async fn serve(args: Args) -> Result<String, String> {
     let gen = args.generation;
 
     // 等待会话建立（有界 10s）——无消费者时推帧会被 DropOldest 丢弃（设计行为，
-    // 但生产/测量语义都要求「会话后推帧」）
+    // 但生产/测量语义都要求「会话后推帧」）。等「注册」（registered_sessions，
+    // 握手完成并挂上扇出队列）而非 accept 计数：多会话语义下注册前的 push
+    // 按实时丢弃，不等注册会白丢开头若干帧（M1-T6 KI-G0-2）。
     let session_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while handle.metrics().active_sessions == 0 {
+    while handle.registered_sessions() == 0 {
         if tokio::time::Instant::now() >= session_deadline {
             return Err("等待会话超时（10s）".to_string());
         }
@@ -235,7 +237,14 @@ async fn serve(args: Args) -> Result<String, String> {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     handle.shutdown(ctl::ShutdownReason::Normal).await;
-    let _ = join.await.map_err(|e| format!("accept join: {e}"))?;
+    // accept 循环的最终结果必须显形（真机 2026-11-24：监听死亡曾被 let _ 吞掉）
+    let accept_result: Result<(), String> = join
+        .await
+        .map_err(|e| format!("accept join: {e}"))
+        .and_then(|r| r);
+    if let Err(e) = accept_result {
+        eprintln!("[device-bridge] accept loop ended: {e}");
+    }
     // 等会话任务处理完 EOF（有界 2s）——metrics 快照须反映「会话已关」终态
     let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while handle.metrics().active_sessions != 0 {

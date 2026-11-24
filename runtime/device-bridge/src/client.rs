@@ -583,6 +583,22 @@ mod tests {
         client.run(Some(deadline.into_std()), &mut noop).await
     }
 
+    /// 等待服务端把本会话的帧队列注册进扇出表（M1-T6 多会话语义：
+    /// 注册前的 push 一律按实时丢弃，不再有共享队列兜底缓冲）。
+    /// 客户端 connect() 在发出 CONFIRM 后即返回，而服务端要读到 CONFIRM
+    /// 才注册——测试必须在压帧前对齐这个缝隙。
+    async fn wait_session_registered(handle: &crate::server::PipeServerHandle, want: usize) {
+        let deadline = TokioInstant::now() + Duration::from_secs(2);
+        while handle.registered_sessions() < want {
+            assert!(
+                TokioInstant::now() < deadline,
+                "会话未在 2s 内注册（registered={} want={want}）",
+                handle.registered_sessions()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// 握手 + 帧接收（全载荷）+ 统计。
     #[tokio::test]
     async fn client_receives_frames_with_full_payload() {
@@ -596,6 +612,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("connect: {e}"));
 
+        wait_session_registered(&handle, 1).await;
         let payload = [0xA5u8; 64];
         for seq in 1..=3u64 {
             handle
@@ -688,6 +705,7 @@ mod tests {
             .connect()
             .await
             .unwrap_or_else(|e| panic!("connect1: {e}"));
+        wait_session_registered(&h1, 1).await;
         let payload = [1u8; 64];
         for seq in 1..=3u64 {
             h1.push_frame(&env_of(seq, 1, 64), &payload)
@@ -725,6 +743,7 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("reconnect: {e}"));
         assert_eq!(client.stats().reconnects, 1);
+        wait_session_registered(&h2, 1).await;
         // 同代 seq 回退（服务端 #2 忘记代际推进，重发 gen1 seq2）→ 重放拒绝
         h2.push_frame(&env_of(2, 1, 64), &payload)
             .unwrap_or_else(|e| panic!("push stale: {e:?}"));
