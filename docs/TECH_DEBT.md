@@ -94,9 +94,9 @@
 | 来源 | M1-T6 goal §6（run `G1-20261116-155907-4428`，`perf.json` `latency`） |
 | 关联代码 | `platforms/windows/virtual-camera/ipc/pipe_client.cpp`（`IpcFrameInput::Run()`：每轮迭代无条件 `Sleep(1)`×10）；`runtime/device-bridge/src/server.rs`（生产者 4 帧队列） |
 | 责任任务 | **M1-T8 前修复或计入预算**（建议 M2 初） |
-| 验收标准 | ①定位延迟来源（假设：轮询睡眠粒度 + 队列深度；**未验证**）；②修复后同方法复测：p50/p95/p99 显著下降且方法可复用；③不引入 P1-2 类异步取消风险、`Stop()` 仍有界 |
+| 验收标准 | ①定位延迟来源——**已完成**：读循环无条件 10×Sleep(1) 在会话 0 为 156.25ms 轮询周期（标记间隔拟合 + 重试节拍两项直接证据）；②修复后同方法复测：p50/p95/p99 显著下降且方法可复用；③不引入 P1-2 类异步取消风险、`Stop()` 仍有界 |
 | 关闭证据 | run（G1）：修复前后同方法的 handoff 分布 + `Stop()` 有界性测试 |
-| 状态 | **OPEN（2026-11-24 登记）**——旧 DLL 真帧窗口 85 样本：min 8.8ms / p50 57.7ms / p95 142.1ms / p99 273.1ms；直连管道客户端仅 p50 5–7ms |
+| 状态 | **ROOT_CAUSE_FOUND（2026-11-24 晚，未修复）**——**根因 = IPC 读循环的无条件 10×Sleep(1) 在 Frame Server 进程里是 156.25ms 轮询周期**（会话 0 的 Sleep 按 15.625ms 节拍取整：配置 25ms 的重试间隔实测 31–32ms；DLL 收帧标记间隔恰为 156.25ms 的 21/22 倍，残差 rms 7–8ms，而「30fps 匀速」模型残差 65–74ms；新旧 DLL 相同）。时延旧 DLL 真帧窗口 85 样本：min 8.8ms / p50 57.7ms / p95 142.1ms / p99 273.1ms；直连管道客户端 p50 5–7ms。证据：run `G1-20261116-155907-4428` `logs/trace-read-period-fit.txt`。**修复方向（待用户确认）**：睡眠片之间用 PeekNamedPipe 探测数据（单帧最长等待降至 15.6ms），或改为数据到达即唤醒的等待；需重建部署 DLL |
 
 ### P2-3 · RequestSample 无节流拉取（约 6k 次/秒，99.5% 为重投）
 
@@ -120,9 +120,9 @@
 | 来源 | M1-T6 trace 复查（run `G1-20261116-155907-4428`，`security-checklist.md` R1）：11-24 的 10 次连接全部 `open: OK fail-open`（`OpenProcess` err=5），11-17 的 2 次为 `verified` |
 | 关联代码 | `platforms/windows/virtual-camera/ipc/pipe_client.cpp`（`IpcFrameInput::TryOpenPipe`） |
 | 责任任务 | **P1-1 的组成部分**；M2 前定位 |
-| 验收标准 | ①查明 11-17 与 11-24 之间的差异（令牌/进程 DACL）；②映像核验在部署拓扑下生效，或以等效机制（管道所有者 SID 校验等）替代并实测 |
+| 验收标准 | ①查明 11-17 与 11-24 之间的差异（令牌/进程 DACL）——**已完成**：差异在启动方式（MSYS spawn 给子进程 DACL 加了 AU:0x1000；原生 CreateProcess 没有）；②映像核验在部署拓扑下生效，或以等效机制（管道所有者 SID 校验等）替代并实测 |
 | 关闭证据 | run（G1）：连接日志显示核验生效；冒名服务端被拒的负向用例 |
-| 状态 | **OPEN（2026-11-24 登记）**——原因未调查 |
+| 状态 | **ROOT_CAUSE_FOUND（2026-11-24 晚，未修复）**——**根因 = 生产者进程的 DACL 取决于启动方式**：同一 `ping.exe` 由 bash（MSYS）直接启动时进程 DACL 含 `(A;;0x1000;;;AU)`（Authenticated Users 得 PROCESS_QUERY_LIMITED_INFORMATION），LocalService（Frame Server）可 OpenProcess → 映像核验生效（`verified`）；由 cmd / PowerShell `Start-Process`（原生 CreateProcess + 令牌默认 DACL）启动时 DACL 只有用户本人、BA、SY → ACCESS_DENIED → fail-open。11-17 的 `verified` 来自当时用 bash 直接启动生产者；改用 PowerShell 分离启动后（11-23 起）全部 fail-open。**真实部署（安装器 / 计划任务 / 服务）用的是默认 DACL ⇒ 该防线默认失效。**证据：run `G1-20261116-155907-4428` `logs/proc-sd-launch-method.txt`、`staging/proc-sd.ps1`。**修复方向（待用户确认，未实施）**：生产者启动时对自身进程 DACL 追加一条仅授 Frame Server 身份 （per-service SID，见 ADR-014）`0x1000` 的 ACE，使其不依赖启动方式；真机核验需 trace 开启 + 提权捞取 |
 
 ### P2-5 · 回调预算残余：互斥锁上界非硬保证 + 边际超出
 
@@ -147,7 +147,7 @@
 | P2-1 | P2 | 生产化加固（建议 M5） | OPEN（2026-11-16 登记） | 2026-11-16 |
 | P1-4 | P1 | M1-T6（已修复）/ ADR-014 勘误 | **FIXED**（2026-11-24；代码+测试+真机正负向对照；待 ADR 接受后 CLOSED） | 2026-11-24 |
 | P1-5 | P1 | M1-T6（真实相机应用复测）/ M2（成因与处置） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD；OS 层两条并发通道已定位） | 2026-11-24 |
-| P2-2 | P2 | M1-T8 前修复或计入预算 | OPEN（2026-11-24 登记；NFR-03 风险） | 2026-11-24 |
+| P2-2 | P2 | M1-T8 前修复（读循环 156.25ms 轮询周期） | ROOT_CAUSE_FOUND（2026-11-24 晚；修复待确认，需重建部署 DLL） | 2026-11-24 |
 | P2-3 | P2 | M2（需 ADR：OS Adapter 交互方式） | OPEN（2026-11-24 登记） | 2026-11-24 |
-| P2-4 | P2 | P1-1 的组成部分 / M2 前 | OPEN（2026-11-24 登记） | 2026-11-24 |
+| P2-4 | P2 | P1-1 的组成部分 / M2 前 | ROOT_CAUSE_FOUND（2026-11-24 晚：生产者进程 DACL 取决于启动方式；修复待确认） | 2026-11-24 |
 | P2-5 | P2 | M1-T8 / M2 | OPEN（2026-11-24 登记） | 2026-11-24 |
