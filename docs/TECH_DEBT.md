@@ -81,9 +81,9 @@
 | 来源 | M1-T6 KI-G0-2 实测（run `G1-20261116-155907-4428`，`decision.md`「KI-G0-2 配对矩阵」） |
 | 关联代码 | 无（失败的后到者从未到达 Shutu 生产者/IPC/DLL——DLL trace 中无其 StartInternal、无其管道会话）；责任域在 Frame Server / 应用打开方式 |
 | 责任任务 | **M2**（定位与处置）；M1-T7（共享模式打开物理摄像头）相关 |
-| 验收标准 | ①定位「先到者相关独占」的机制（候选：应用以独占控制方式打开；Frame Server 对该虚拟摄像头注册的共享策略）；②Windows Camera + Chrome（或 OBS）同设备并发，双方 frameCount 同时单调；③关闭一方不影响另一方；④设备移除时 Chrome track ENDED 语义可核查 |
+| 验收标准 | ①定位两条并发通道的成因（已实测确立的规律：W = WinRT 捕获引擎客户端、S = MF Source Reader / DirectShow 客户端；同通道互斥、跨通道共存；成因未定位）；②Windows Camera + Chrome（或 OBS）同设备并发，双方 frameCount 同时单调；③关闭一方不影响另一方；④设备移除时 Chrome track ENDED 语义可核查 |
 | 关闭证据 | run（G1）：配对矩阵全绿的日志 + 截图 + Frame Server 无错误记录 |
-| 状态 | **OPEN（2026-11-24 登记）**——已确立：TestVCam（同步 Source Reader）持有时 Chrome 可并发；Chrome、ffmpeg(dshow)、Windows 相机持有时后到者全部被拒。机制未定位。设备移除 ENDED 语义未测（安装生命周期 NOT_RUN） |
+| 状态 | **OPEN（2026-11-24 登记）**——已确立（长寿命持有者矩阵，12 格全部吻合）：Chrome ↔ WinRT MediaCapture **双向并发**（双方均出真帧，关闭一方不影响另一方）；WinRT ↔ WinRT `E_ACCESSDENIED`；Chrome ↔ Chrome / DirectShow 各组合被拒。**未确立**：goal 指定的真实「Windows 相机 + Chrome」配对——上午双向失败的观察与上述规律矛盾（候选解释：相机应用同时占用两条通道 / 当时应用状态不干净），须用全新启动的相机应用复测；两条通道的成因；设备移除时的 ENDED 语义（安装生命周期 NOT_RUN） |
 
 ### P2-2 · 端到端交接时延偏高（DLL 管道客户端轮询读循环）
 
@@ -146,7 +146,7 @@
 | P1-3 | P1 | M1-T4 / M1-T5 | **CLOSED**（2026-11-14 复评：ADR-013 选项乙 TH-08R/E 复测全过，确认 ADR-012 D2；消费侧 2026-11-16 达成） | 2026-11-13 |
 | P2-1 | P2 | 生产化加固（建议 M5） | OPEN（2026-11-16 登记） | 2026-11-16 |
 | P1-4 | P1 | M1-T6（已修复）/ ADR-014 勘误 | **FIXED**（2026-11-24；代码+测试+真机正负向对照；待 ADR 接受后 CLOSED） | 2026-11-24 |
-| P1-5 | P1 | M2（定位与处置） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD） | 2026-11-24 |
+| P1-5 | P1 | M1-T6（真实相机应用复测）/ M2（成因与处置） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD；OS 层两条并发通道已定位） | 2026-11-24 |
 | P2-2 | P2 | M1-T8 前修复或计入预算 | OPEN（2026-11-24 登记；NFR-03 风险） | 2026-11-24 |
 | P2-3 | P2 | M2（需 ADR：OS Adapter 交互方式） | OPEN（2026-11-24 登记） | 2026-11-24 |
 | P2-4 | P2 | P1-1 的组成部分 / M2 前 | OPEN（2026-11-24 登记） | 2026-11-24 |
