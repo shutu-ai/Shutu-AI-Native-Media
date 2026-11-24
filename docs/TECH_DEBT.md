@@ -18,7 +18,7 @@
 | 责任任务 | **M1-T4（实现+测试）**、**M1-T5（MediaSource 客户端侧对接验证）** |
 | 验收标准 | ①DACL 按 ADR-012 S2 最小授权（`D:P` + 单条 `GRGW` ACE，无 Everyone/NULL SID/继承）；②U1 实测：`NT SERVICE\FrameServer`（per-service SID）与 `S-1-5-19` 两种 DACL 主体下 Frame Server 客户端连接结果，取更紧者；③`FILE_FLAG_FIRST_PIPE_INSTANCE` 抢占防护与 `PIPE_REJECT_REMOTE_CLIENTS` 生效实测（U3）；④攻击场景测试通过：未授权 SID 拒绝、非 Frame Server 的 LocalService 进程连接被拒（S1 风险实测）、管道名被抢占时服务端拒绝启动、客户端拒绝冒名服务端（`GetNamedPipeServerProcessId` 校验）、多用户会话下其他用户不可连接；⑤应用层握手（版本+challenge）拒绝非握手连接 |
 | 关闭证据 | run（G1）：`test-results.json`（含④⑤全部用例的通过/拒绝记录与错误码）、`security-checklist.md`（S1-S4 逐条对照）、跨会话连接日志（LS 侧或同等身份进程） |
-| 状态 | **OPEN（M1-T4 传输侧完成 2026-11-14，残余显式登记）**——已实测：DACL 位 18 组合矩阵（GW 非最小/最小写授权=GW+GR/GRGW 走私 FILE_CREATE_PIPE_INSTANCE 实证）、FIRST_PIPE_INSTANCE 抢占防护、REJECT_REMOTE_CLIENTS(0x8)、未授权 SID 拒绝、冒名服务端拒绝（映像名核验）、握手 fail-closed 全套；**M1-T5 真机进展（2026-11-16，run `G1-20261115-151457-d414`）**：LocalService 跨身份正向路径实测通过（svchost(Frame Server) -> 用户会话 pipe-server，显式 `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)` DACL：连接 + S3-1 映像核验 + 三步握手 + 38 帧交付；同时实证默认属主-only SDDL 对 LS err=5——部署配置必须显式授 LS）；跨令牌 OpenProcess(QUERY_LIMITED) 实际成功（此前猜测的 ACCESS_DENIED 不成立，fail-open 细化分支保留为计数防御）；**NOT_RUN 残余（收窄）**：①FrameServer per-service SID 变体 DACL 真机效果 ②跨 Windows 用户负向测试（两残余均 → M1-T6，复评触发不变）；run `G1-20261114-152216-c04d` + `G1-20261115-151457-d414` security-checklist 逐条对照 |
+| 状态 | **OPEN（M1-T4 传输侧完成 2026-11-14，残余显式登记）**——已实测：DACL 位 18 组合矩阵（GW 非最小/最小写授权=GW+GR/GRGW 走私 FILE_CREATE_PIPE_INSTANCE 实证）、FIRST_PIPE_INSTANCE 抢占防护、REJECT_REMOTE_CLIENTS(0x8)、未授权 SID 拒绝、冒名服务端拒绝（映像名核验）、握手 fail-closed 全套；**M1-T5 真机进展（2026-11-16，run `G1-20261115-151457-d414`）**：LocalService 跨身份正向路径实测通过（svchost(Frame Server) -> 用户会话 pipe-server，显式 `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;LS)` DACL：连接 + S3-1 映像核验 + 三步握手 + 38 帧交付；同时实证默认属主-only SDDL 对 LS err=5——部署配置必须显式授 LS）；跨令牌 OpenProcess(QUERY_LIMITED) 实际成功（此前猜测的 ACCESS_DENIED 不成立，fail-open 细化分支保留为计数防御）；**NOT_RUN 残余（收窄）**：①FrameServer per-service SID 变体 DACL 真机效果 ②跨 Windows 用户负向测试（两残余均 → M1-T6，复评触发不变）；run `G1-20261114-152216-c04d` + `G1-20261115-151457-d414` security-checklist 逐条对照；**M1-T6 真机进展（2026-11-24，run `G1-20261116-155907-4428`）**：验收标准②的 U1 **实测通过**（`NT SERVICE\FrameServer` per-service SID 可作 DACL 主体，最小授权配置真机交付真实帧）；部署 DACL 配方缺陷单列为 P1-4（代码已修复）；服务端映像核验 fail-open 单列为 P2-4；跨 Windows 用户负向与非 Frame Server 的 LocalService 进程负向仍未测（单账户环境）⇒ **保持 OPEN** |
 
 ### P1-2 · PoC 异步 I/O 取消逻辑存在取消完成竞争，禁止复制进产品
 
@@ -59,6 +59,84 @@
 | 关闭证据 | 契约变更（control-v0.1 → v0.2 需走 ADR）+ 双端实现 + 负向用例 |
 | 状态 | **OPEN（2026-11-16 登记）**——当前缓解：管道 DACL 最小授权（LS/B A/SY 显式 grant，D:P 无继承）+ 服务端 PID/镜像核验（S3-1）+ 三步握手 nonce/challenge；同会话冒充（S3-1 目标威胁）已 fail-closed |
 
+### P1-4 · 管道 DACL 部署配方不可部署（服务端自身无权创建后续实例）
+
+| 字段 | 内容 |
+|---|---|
+| 问题 ID | P1-4 |
+| 严重程度 | **P1（高）**——按 ADR-012 S2 配方部署的服务端在首个会话结束后永久失聪，且此前无任何告警 |
+| 来源 | M1-T6 真机取证（run `G1-20261116-155907-4428`，2026-11-24）：11-17 17:53 与 11-24 10:39 两次客户端 err=2 风暴同源 |
+| 关联代码 | `runtime/device-bridge/src/server.rs`（`spawn_server` DACL 自检、`probe_next_instance`）；部署 DACL 由调用方 `--sddl` 给出 |
+| 责任任务 | **M1-T6（代码修复已完成）**；配方勘误需 ADR（`docs/adr/ADR-014-…`，Proposed，待用户接受） |
+| 验收标准 | ①显式保护 DACL 未授服务端自身时，服务端**启动即**同步失败并给出可操作错误；②修正配方（客户端身份 GRGW + 服务端自身 SID GRGW）下会话可反复建立；③S3 抢占同步拒绝不回退；④真机：Frame Server 在修正配方（含 per-service SID 变体）下接入并交付真实帧 |
+| 关闭证据 | run `G1-20261116-155907-4428`：`logs/producer-legacy-dacl-neg.stderr.log`（真机负向对照）、`logs/dacl-service-sid-chrome-real-frames.txt`、`logs/kig02-compliant1.txt`；单元测试 4 项（`startup_fails_fast_when_dacl_lacks_server_create_instance`、`server_ace_with_create_instance_bit_alone_is_not_enough`、`protected_dacl_with_server_ace_serves_session_churn`、`startup_refuses_when_pipe_name_is_already_in_use`） |
+| 状态 | **FIXED（2026-11-24，M1-T6）**——代码、测试、真机正/负向对照齐备。**未标 CLOSED**：ADR-012 S2 勘误尚未被接受，且「0x4 单独不够、需 GRGW」的内核行为只在 Build 26200 上实测 |
+
+### P1-5 · 同一虚拟设备多消费者：后到消费者能否接入取决于先到者（KI-G0-2）
+
+| 字段 | 内容 |
+|---|---|
+| 问题 ID | P1-5 |
+| 严重程度 | **P1（高）**——基线 §5.1 第 7 步「多消费者并发」未达成；goal 要求的「Windows Camera + Chrome」配对双向失败 |
+| 来源 | M1-T6 KI-G0-2 实测（run `G1-20261116-155907-4428`，`decision.md`「KI-G0-2 配对矩阵」） |
+| 关联代码 | 无（失败的后到者从未到达 Shutu 生产者/IPC/DLL——DLL trace 中无其 StartInternal、无其管道会话）；责任域在 Frame Server / 应用打开方式 |
+| 责任任务 | **M2**（定位与处置）；M1-T7（共享模式打开物理摄像头）相关 |
+| 验收标准 | ①定位「先到者相关独占」的机制（候选：应用以独占控制方式打开；Frame Server 对该虚拟摄像头注册的共享策略）；②Windows Camera + Chrome（或 OBS）同设备并发，双方 frameCount 同时单调；③关闭一方不影响另一方；④设备移除时 Chrome track ENDED 语义可核查 |
+| 关闭证据 | run（G1）：配对矩阵全绿的日志 + 截图 + Frame Server 无错误记录 |
+| 状态 | **OPEN（2026-11-24 登记）**——已确立：TestVCam（同步 Source Reader）持有时 Chrome 可并发；Chrome、ffmpeg(dshow)、Windows 相机持有时后到者全部被拒。机制未定位。设备移除 ENDED 语义未测（安装生命周期 NOT_RUN） |
+
+### P2-2 · 端到端交接时延偏高（DLL 管道客户端轮询读循环）
+
+| 字段 | 内容 |
+|---|---|
+| 问题 ID | P2-2 |
+| 严重程度 | **P2（中）**——对 NFR-03（应用级 p95 ≤ 150ms）构成风险：仅「生产者打点 → MF 采样时间」一段 p95 已达 142ms |
+| 来源 | M1-T6 goal §6（run `G1-20261116-155907-4428`，`perf.json` `latency`） |
+| 关联代码 | `platforms/windows/virtual-camera/ipc/pipe_client.cpp`（`IpcFrameInput::Run()`：每轮迭代无条件 `Sleep(1)`×10）；`runtime/device-bridge/src/server.rs`（生产者 4 帧队列） |
+| 责任任务 | **M1-T8 前修复或计入预算**（建议 M2 初） |
+| 验收标准 | ①定位延迟来源（假设：轮询睡眠粒度 + 队列深度；**未验证**）；②修复后同方法复测：p50/p95/p99 显著下降且方法可复用；③不引入 P1-2 类异步取消风险、`Stop()` 仍有界 |
+| 关闭证据 | run（G1）：修复前后同方法的 handoff 分布 + `Stop()` 有界性测试 |
+| 状态 | **OPEN（2026-11-24 登记）**——旧 DLL 真帧窗口 85 样本：min 8.8ms / p50 57.7ms / p95 142.1ms / p99 273.1ms；直连管道客户端仅 p50 5–7ms |
+
+### P2-3 · RequestSample 无节流拉取（约 6k 次/秒，99.5% 为重投）
+
+| 字段 | 内容 |
+|---|---|
+| 问题 ID | P2-3 |
+| 严重程度 | **P2（中）**——任一消费者流式期间 Frame Server 进程约半个核用于回调（估算：6.1k/s × 77µs；CPU 非提权不可测，未实测） |
+| 来源 | M1-T6 goal §6（run `G1-20261116-155907-4428`，`perf.json` `frame_count_relation`） |
+| 关联代码 | 上游样例「请求即出帧」设计 + `SimpleMediaStream::RequestSample`（`third_party/.../SimpleMediaStream.cpp`，补丁 0002） |
+| 责任任务 | M2（节流/按新帧交付需评估 Frame Server 对「挂起请求」的超时语义；属 OS Adapter 交互方式变更 ⇒ 需 ADR） |
+| 验收标准 | 新帧率 30fps 时 RequestSample 调用率降至同一量级（或由源显式按帧率交付），CPU 实测下降，无流中断 |
+| 关闭证据 | run（G1）：提权采样的 Frame Server CPU + 新增 req 计数 |
+| 状态 | **OPEN（2026-11-24 登记）** |
+
+### P2-4 · 服务端映像名核验在真机上走 fail-open（S3-1）
+
+| 字段 | 内容 |
+|---|---|
+| 问题 ID | P2-4 |
+| 严重程度 | **P2（中）**——客户端侧防冒名服务端的设计防线实际未生效，当前依赖管道 DACL + 握手 |
+| 来源 | M1-T6 trace 复查（run `G1-20261116-155907-4428`，`security-checklist.md` R1）：11-24 的 10 次连接全部 `open: OK fail-open`（`OpenProcess` err=5），11-17 的 2 次为 `verified` |
+| 关联代码 | `platforms/windows/virtual-camera/ipc/pipe_client.cpp`（`IpcFrameInput::TryOpenPipe`） |
+| 责任任务 | **P1-1 的组成部分**；M2 前定位 |
+| 验收标准 | ①查明 11-17 与 11-24 之间的差异（令牌/进程 DACL）；②映像核验在部署拓扑下生效，或以等效机制（管道所有者 SID 校验等）替代并实测 |
+| 关闭证据 | run（G1）：连接日志显示核验生效；冒名服务端被拒的负向用例 |
+| 状态 | **OPEN（2026-11-24 登记）**——原因未调查 |
+
+### P2-5 · 回调预算残余：互斥锁上界非硬保证 + 边际超出
+
+| 字段 | 内容 |
+|---|---|
+| 问题 ID | P2-5 |
+| 严重程度 | **P2（低）** |
+| 来源 | M1-T6 goal §6（run `G1-20261116-155907-4428`，`perf.json` `callback_budget.residual`） |
+| 关联代码 | `platforms/windows/virtual-camera/ipc/frame_stage.h`（`TryCopyLatest` 持槽位互斥锁） |
+| 责任任务 | M1-T8 / M2（视实测决定是否做 `try_lock` + 私有重投缓冲） |
+| 验收标准 | 回调路径对「另一线程持有的临界区」的等待由构造保证为零（或实测在 NFR 窗口内零次超出 10ms） |
+| 关闭证据 | run（G1）：长窗 req_over_budget=0 的 trace 或设计变更后的测试 |
+| 状态 | **OPEN（2026-11-24 登记）**——修复后 305,347 次回调中 2 次边际超出（最大 10.82ms） |
+
 ## 索引
 
 | ID | 严重程度 | 责任任务 | 状态 | 建立 |
@@ -67,3 +145,9 @@
 | P1-2 | P1 | M1-T4 | **CLOSED**（2026-11-14） | 2026-11-13 |
 | P1-3 | P1 | M1-T4 / M1-T5 | **CLOSED**（2026-11-14 复评：ADR-013 选项乙 TH-08R/E 复测全过，确认 ADR-012 D2；消费侧 2026-11-16 达成） | 2026-11-13 |
 | P2-1 | P2 | 生产化加固（建议 M5） | OPEN（2026-11-16 登记） | 2026-11-16 |
+| P1-4 | P1 | M1-T6（已修复）/ ADR-014 勘误 | **FIXED**（2026-11-24；代码+测试+真机正负向对照；待 ADR 接受后 CLOSED） | 2026-11-24 |
+| P1-5 | P1 | M2（定位与处置） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD） | 2026-11-24 |
+| P2-2 | P2 | M1-T8 前修复或计入预算 | OPEN（2026-11-24 登记；NFR-03 风险） | 2026-11-24 |
+| P2-3 | P2 | M2（需 ADR：OS Adapter 交互方式） | OPEN（2026-11-24 登记） | 2026-11-24 |
+| P2-4 | P2 | P1-1 的组成部分 / M2 前 | OPEN（2026-11-24 登记） | 2026-11-24 |
+| P2-5 | P2 | M1-T8 / M2 | OPEN（2026-11-24 登记） | 2026-11-24 |

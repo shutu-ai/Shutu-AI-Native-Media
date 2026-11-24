@@ -15,7 +15,7 @@
 | M1-T3 | 传输无关 FrameEnvelope、帧缓冲抽象与契约测试（2026-11-14 重定义，ADR-012 方案 B） | M1-T1 | — | 已完成（run G1-20261114-104836-24c7） |
 | M1-T4 | Named Pipe 控制通道 + 候选帧承载实测（版本化、ACL、身份校验；P1-1/P1-2/P1-3） | M1-T1, M1-T3 | — | 已完成（run G1-20261114-152216-c04d；P1-3 判定 NO_GO ⇒ ADR-013 Proposed 待用户确认，M1-T5 数据路径集成暂停） |
 | M1-T5 | VirtualCamera MediaSource 接入已验证的 Device Bridge 帧承载通道 | M0-T4, M1-T3, M1-T4 | — | 已完成（run G1-20261115-151457-d414；真机冒烟判据达成：Frame Server 消费 sessions_total=1/delivered=38，2026-11-16，已完整回滚；时域缺陷真机定位修复） |
-| M1-T6 | 端到端验证 + 多消费者/用户切换/重复安装卸载 | M1-T2, M1-T3, M1-T4, M1-T5 | — | 未开始 |
+| M1-T6 | 端到端验证 + 多消费者/用户切换/重复安装卸载 | M1-T2, M1-T3, M1-T4, M1-T5 | — | HOLD（待用户确认；2026-11-24，run G1-20261116-155907-4428）——端到端 720p30 真机贯通、故障注入/恢复、源码可重建性 PASS；KI-G0-2（相机+Chrome 同设备并发）未闭环、安装生命周期未执行 |
 | M1-T7 | 物理摄像头输入接入（权限、防争抢） | M1-T6 | — | 未开始 |
 | M1-T8 | **G1 Gate 汇总**（30min、kill 备用画面、NFR-01/03/07 初步；AGG） | M1-T6, M1-T7 终态（AGG） | — | 未开始 |
 
@@ -286,7 +286,8 @@ M1-T2、M1-T3、M1-T4、M1-T5。
 **10. 应保留的测试证据**
 `perf.json`（帧率/PTS）、`test-results.json`、`device-enumeration.txt`、`screenshots/`、故障注入时序日志。
 
-**11. 状态**：未开始（2026-11-14 链路描述修订；真机验收标准与 KI-G0-1/KI-G0-2 强制闭环项不变）
+**11. 状态**：**HOLD（待用户确认；2026-11-24，run `G1-20261116-155907-4428`）**——不标完成（KI-G0-2 未闭环）。逐项：①端到端 720p30 NV12 真机贯通（Windows 相机 / Chrome / TestVCam / ffmpeg 均见真实 SMPTE 帧）＝PASS；②KI-G0-1：≥10 轮切换全部恢复，`0xA00F4241` 两类根因已定位（trace 门崩溃 → commit 3bc03f0；另一类与「另一消费者持有设备」同时出现）→ 建议按条件 B 关闭，**CLOSED 须用户确认**；③**KI-G0-2＝HOLD**：goal 要求的「相机 + Chrome」双向失败（相机在 Chrome 持真流时切换失败；Chrome 在相机持流时 `Device in use`）。可确立的事实：该虚拟设备**可以**被两个 OS 级消费者并发使用（TestVCam 持有时 Chrome 可加入并并发），但**能否并发取决于先到者**——Chrome、ffmpeg(dshow)、Windows 相机作为先到者时后到者全部被拒；冲突发生在 Shutu 生产者/IPC/DLL 之上，机制未定位（见 decision.md「KI-G0-2 配对矩阵」）；④故障注入/恢复＝PASS（杀生产者 → ~1s 后占位卡、注册保持、Frame Server 不崩；重启 → 连接后 0.32s 收到首帧；SDDL 未授权 fail-closed；首连 now_=0 缺陷未复现）；⑤安装生命周期 ≥3 轮＝**NOT_RUN**（已授权，UAC 未获同意）；⑥用户切换＝NOT_VERIFIED（单账户环境）；⑦回调预算＝修复后 PASS 附残余（占位帧此前 100% 超预算，见 ADR-014 与 TECH_DEBT）；⑧回滚：用户决定保留虚拟摄像头与诊断设置。
+**本任务实现产出（随 run 归档）**：生产者多会话扇出 + 启动同步 DACL 自检（`runtime/device-bridge/src/server.rs`、`session.rs`）；FrameStage 1s 陈旧门；`PlaceholderCache` + 回调整体预算统计（`platforms/windows/virtual-camera/ipc/`）；补丁 0002 重新生成（`patches/`）。新识别并登记的技术债见 `docs/TECH_DEBT.md`（P1-4/P1-5/P2-2/P2-3/P2-4/P2-5）与 `docs/adr/ADR-014`（Proposed）。
 
 ---
 

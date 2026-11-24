@@ -82,6 +82,22 @@
 
 正常 run（无 env、无标记）零写入零调试输出——由 test_perf 的门控断言 + 真机 §8 场景验证。测量场景（§6 性能窗）须先放标记文件再启动 Frame Server/宿主，用后删除（§9 残留清单含此项）。
 
+### 7-4. 2026-11-24 追加（patch 0002 重新生成；真机取证 run `G1-20261116-155907-4428`）
+
+| # | 位置 | 变更 | 语义 |
+|---|---|---|---|
+| T6 | `ipc/frame_stage.h` | `TryCopyLatest` 新增末参 `now_ms`（GetTickCount64 域）+ `staleness_ms_`（默认 1000ms，测试缝 `set_staleness_ms`）：超龄帧返回 `Empty`；`now_ms==0` 保持遗留无界行为 | goal §5.2：生产者被杀后画面此前**冻结在最后一帧**，现 ~1s 后走占位路径；1s 宽限骑过切换期瞬断。陈旧判定先于几何比较 |
+| T7 | `SimpleMediaStream.cpp/.h` | 新增 `PlaceholderCache m_placeholder`：`StartInternal` 渲染一次降级卡；`SetRGBMask` 改为类外定义并在其中重渲染；`RequestSample` 占位路径改为行 memcpy，失败路径先 `Unlock2D` 再返回；新增 `PreparePlaceholderLocked()` | goal §6：上游 `SimpleFrameGenerator` 每次 RequestSample 逐像素重渲染（720p 实测 15–33ms/帧，100% 超 10ms 预算且不在预算统计内）。修复后真机：占位回调均值 99µs、0 次超预算 |
+| T8 | `ipc/placeholder_cache.h`（新） | `Prepare`（渲染器模板，成功才提交）/ `Matches` / `CopyTo`（NV12：Y 在 dest、UV 在 dest+pitch*h；BGRA 行拷贝） | 归属 Shutu 自有代码，不进入上游 diff |
+| T9 | `ipc/callback_budget.h`（新） | `kCallbackBudgetMs` / `kNsPerMs` / `ExceedsCallbackBudget()`——预算换算的唯一定义 | 独立代码审查发现初版把 ms×10,000,000（阈值成了 100ms）；以单元测试固定 |
+| T10 | `SimpleMediaStream.cpp` RequestSample | 计时锚前移到**取流锁之前**；新增 `m_perfReqOverBudget` / `m_perfReqFirstNs` / `m_perfLockWaitNsMax`；整回调跨度写入 `RecordReqNs` 环 | 预算覆盖**整个回调**（锁等待+分配+拷贝/占位+事件队列），不再只包 TryCopyLatest |
+| T11 | `SimpleMediaStream.cpp` StopInternal | `perf:` 行新增 `req_first_us` / `req_over_budget` / `lock_wait_max_us` 与 `req p50/p95/p99`；`budget_viol` **改名** `copy_over_budget` | 字段名变更：T5 行的 `budget_viol` 自此不再存在 |
+| T12 | `ipc/pipe_client.h/.cpp` | 性能环泛化为嵌套 `NsRing`（`copy_ring_` / `req_ring_`）；新增 `RecordReqNs` / `req_perf()`；向 `TryCopyLatest` 传 `NowMs()` | — |
+| T13 | `ipc/shutu_trace.h` | trace 门由 `INIT_ONCE` 改为 interlocked 整数状态机（commit 3bc03f0，2026-11-23：Frame Server 0xC00000F1 四次崩溃的根因修复） | 诊断设施不得杀死媒体宿主 |
+| T14 | `shutu-tests/test_perf.cpp` | 新增 `TestStageStaleness`（10）、`TestPlaceholderCache`（~125）、`TestReqPerfRing`（7）、`TestCallbackBudget`（13）；合计 445 检查 | `serve_720p_us` ≈ 27–43µs；持锁压力 `wait_max` 0.39–0.68ms |
+
+**已知残余（见 `docs/TECH_DEBT.md`）**：P2-2 交接时延（`pipe_client.cpp` 轮询读循环每轮无条件 `Sleep(1)×10`）、P2-3 RequestSample 无节流拉取、P2-5 回调预算残余（互斥锁上界非硬保证；305,347 次回调中 2 次边际超出）。
+
 ## 5. 构建/复现
 
 ```powershell
