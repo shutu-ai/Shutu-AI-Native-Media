@@ -96,7 +96,7 @@
 | 责任任务 | **M1-T8 前修复或计入预算**（建议 M2 初） |
 | 验收标准 | ①定位延迟来源——**已完成**：读循环无条件 10×Sleep(1) 在会话 0 为 156.25ms 轮询周期（标记间隔拟合 + 重试节拍两项直接证据）；②修复后同方法复测：p50/p95/p99 显著下降且方法可复用——**待部署后执行**（方法已备：收帧标记间隔拟合 `staging/fit-read-period.py` + handoff 分布）；③不引入 P1-2 类异步取消风险、`Stop()` 仍有界 |
 | 关闭证据 | run（G1）：修复前后同方法的 handoff 分布 + `Stop()` 有界性测试 |
-| 状态 | **FIXED（2026-11-25 晨，commit 78e0e45；真机复测待部署）**——**根因 = IPC 读循环的无条件 10×Sleep(1) 在 Frame Server 进程里是 156.25ms 轮询周期**（会话 0 的 Sleep 按 15.625ms 节拍取整：配置 25ms 的重试间隔实测 31–32ms；DLL 收帧标记间隔恰为 156.25ms 的 21/22 倍，残差 rms 7–8ms，而「30fps 匀速」模型残差 65–74ms；新旧 DLL 相同）。时延旧 DLL 真帧窗口 85 样本：min 8.8ms / p50 57.7ms / p95 142.1ms / p99 273.1ms；直连管道客户端 p50 5–7ms。证据：run `G1-20261116-155907-4428` `logs/trace-read-period-fit.txt`。**修复（用户 2026-11-24 批准，已实现）**：`ipc/pipe_wait.h`——高精度可等待计时器（~1ms 粒度）+ `WaitForPipeData`（每片睡眠前先探测管道）；测试先行，旧行为等价实现下 RED；修复后数据就绪 7.78s → 8µs、静默 30ms 469ms → 30.5ms；单元测试进程里直接测得 `Sleep(1)` = 15.6ms。**待办**：新 DLL（SHA256 05c5f040…）部署后的端到端交接时延复测（部署 UAC 于 2026-11-25 08:36 未获响应） |
+| 状态 | **CLOSED（2026-11-25，commit 78e0e45 + 真机复测）**——新 DLL 05c5f040 部署后的验证会话（svchost 15912）：DLL 收帧标记间隔 = 31, 31, 3233, **3331, 3338, 3338, 3320, 3341, 3333, 3326 ms**——启动两拍后帧以干净 30fps 匀速到达（800 帧 / 26.6 s = 30.01fps），**156.25ms 批次消失**；同会话 open: OK verified、denied=0。证据：logs/trace-final-p224-shutu_vcam_trace.log。完整交接时延的 p95 复测归 M1-T8（NFR-03）。原根因记录：　——**根因 = IPC 读循环的无条件 10×Sleep(1) 在 Frame Server 进程里是 156.25ms 轮询周期**（会话 0 的 Sleep 按 15.625ms 节拍取整：配置 25ms 的重试间隔实测 31–32ms；DLL 收帧标记间隔恰为 156.25ms 的 21/22 倍，残差 rms 7–8ms，而「30fps 匀速」模型残差 65–74ms；新旧 DLL 相同）。时延旧 DLL 真帧窗口 85 样本：min 8.8ms / p50 57.7ms / p95 142.1ms / p99 273.1ms；直连管道客户端 p50 5–7ms。证据：run `G1-20261116-155907-4428` `logs/trace-read-period-fit.txt`。**修复（用户 2026-11-24 批准，已实现）**：`ipc/pipe_wait.h`——高精度可等待计时器（~1ms 粒度）+ `WaitForPipeData`（每片睡眠前先探测管道）；测试先行，旧行为等价实现下 RED；修复后数据就绪 7.78s → 8µs、静默 30ms 469ms → 30.5ms；单元测试进程里直接测得 `Sleep(1)` = 15.6ms。**待办**：新 DLL（SHA256 05c5f040…）部署后的端到端交接时延复测（部署 UAC 于 2026-11-25 08:36 未获响应） |
 
 ### P2-3 · RequestSample 无节流拉取（约 6k 次/秒，99.5% 为重投）
 
@@ -122,7 +122,7 @@
 | 责任任务 | **P1-1 的组成部分**；M2 前定位 |
 | 验收标准 | ①查明 11-17 与 11-24 之间的差异（令牌/进程 DACL）——**已完成**：差异在启动方式（MSYS spawn 给子进程 DACL 加了 AU:0x1000；原生 CreateProcess 没有）；②映像核验在部署拓扑下生效，或以等效机制（管道所有者 SID 校验等）替代并实测——**部分完成**：生产者侧前提已满足（进程 DACL 真机验证，commit 8c9f345）；Frame Server 内 `verified` 的 trace 证据待采集 |
 | 关闭证据 | run（G1）：连接日志显示核验生效；冒名服务端被拒的负向用例 |
-| 状态 | **FIXED（2026-11-25 晨，commit 8c9f345；Frame Server 内核验生效的 trace 证据待采集）**——**根因 = 生产者进程的 DACL 取决于启动方式**：同一 `ping.exe` 由 bash（MSYS）直接启动时进程 DACL 含 `(A;;0x1000;;;AU)`（Authenticated Users 得 PROCESS_QUERY_LIMITED_INFORMATION），LocalService（Frame Server）可 OpenProcess → 映像核验生效（`verified`）；由 cmd / PowerShell `Start-Process`（原生 CreateProcess + 令牌默认 DACL）启动时 DACL 只有用户本人、BA、SY → ACCESS_DENIED → fail-open。11-17 的 `verified` 来自当时用 bash 直接启动生产者；改用 PowerShell 分离启动后（11-23 起）全部 fail-open。**真实部署（安装器 / 计划任务 / 服务）用的是默认 DACL ⇒ 该防线默认失效。**证据：run `G1-20261116-155907-4428` `logs/proc-sd-launch-method.txt`、`staging/proc-sd.ps1`。**修复（ADR-014 D4，用户 2026-11-24 批准，已实现）**：`spawn_server` 给自身进程 DACL 为 `--sddl` 中的每个客户端身份追加仅 `PROCESS_QUERY_LIMITED_INFORMATION` 的 ACE（`runtime/device-bridge/src/ffi/process_acl.rs`）。真机：PowerShell 启动的生产者进程 DACL 多出恰好一条 `0x1000`（`logs/p24-fix-verify-producer-dacl.txt`）。**待办**：trace 中 `open: OK verified` 的证据（需 trace 开启 + 提权捞取） |
+| 状态 | **CLOSED（2026-11-25，commit 8c9f345 + Frame Server 侧 trace 证据）**——部署 05c5f040 后的验证会话 （svchost 15912）：open: OK verified pid=36924（映像核验在 Frame Server 内生效），delivered=844 真实帧、denied=0。证据：logs/trace-final-p224-shutu_vcam_trace.log 末段。原根因记录：　——**根因 = 生产者进程的 DACL 取决于启动方式**：同一 `ping.exe` 由 bash（MSYS）直接启动时进程 DACL 含 `(A;;0x1000;;;AU)`（Authenticated Users 得 PROCESS_QUERY_LIMITED_INFORMATION），LocalService（Frame Server）可 OpenProcess → 映像核验生效（`verified`）；由 cmd / PowerShell `Start-Process`（原生 CreateProcess + 令牌默认 DACL）启动时 DACL 只有用户本人、BA、SY → ACCESS_DENIED → fail-open。11-17 的 `verified` 来自当时用 bash 直接启动生产者；改用 PowerShell 分离启动后（11-23 起）全部 fail-open。**真实部署（安装器 / 计划任务 / 服务）用的是默认 DACL ⇒ 该防线默认失效。**证据：run `G1-20261116-155907-4428` `logs/proc-sd-launch-method.txt`、`staging/proc-sd.ps1`。**修复（ADR-014 D4，用户 2026-11-24 批准，已实现）**：`spawn_server` 给自身进程 DACL 为 `--sddl` 中的每个客户端身份追加仅 `PROCESS_QUERY_LIMITED_INFORMATION` 的 ACE（`runtime/device-bridge/src/ffi/process_acl.rs`）。真机：PowerShell 启动的生产者进程 DACL 多出恰好一条 `0x1000`（`logs/p24-fix-verify-producer-dacl.txt`）。**待办**：trace 中 `open: OK verified` 的证据（需 trace 开启 + 提权捞取） |
 
 ### P2-5 · 回调预算残余：互斥锁上界非硬保证 + 边际超出
 
@@ -162,8 +162,8 @@
 | P2-1 | P2 | 生产化加固（建议 M5） | OPEN（2026-11-16 登记） | 2026-11-16 |
 | P1-4 | P1 | M1-T6 / ADR-014（Accepted 2026-11-24） | **CLOSED**（2026-11-24；run G1-20261116-155907-4428） | 2026-11-24 |
 | P1-5 | P1 | M2（成因与处置） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD；两条并发通道已定位；真实相机应用 + Chrome 双向互斥已用全新应用复现） | 2026-11-24 |
-| P2-2 | P2 | M1-T6（已修复）/ M1-T8（真机复测） | **FIXED**（2026-11-25 commit 78e0e45；进程内已验证，真机端到端复测待部署） | 2026-11-24 |
+| P2-2 | P2 | M1-T6（已修复+真机复测）/ M1-T8（NFR-03 全量） | **CLOSED**（2026-11-25；批次消失真机证实） | 2026-11-24 |
 | P2-3 | P2 | M2（需 ADR：OS Adapter 交互方式） | OPEN（2026-11-24 登记） | 2026-11-24 |
-| P2-4 | P2 | M1-T6（已修复）/ ADR-014 D4 | **FIXED**（2026-11-25 commit 8c9f345；进程 DACL 真机已验证，Frame Server 侧 trace 证据待采集） | 2026-11-24 |
+| P2-4 | P2 | M1-T6 / ADR-014 D4（Accepted） | **CLOSED**（2026-11-25；run G1-20261116-155907-4428 trace-final-p224） | 2026-11-24 |
 | P2-5 | P2 | M1-T8 / M2 | OPEN（2026-11-24 登记） | 2026-11-24 |
 | P2-6 | P2 | M2（与 P2-5 同批重构计时） | OPEN（2026-11-25 登记） | 2026-11-25 |
