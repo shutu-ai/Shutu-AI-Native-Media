@@ -6,6 +6,7 @@
 
 #include "pipe_client.h"
 
+#include "pipe_wait.h"
 #include "shutu_trace.h"
 
 #include <process.h>
@@ -21,6 +22,10 @@ namespace {
 uint64_t NowMs() {
     return GetTickCount64();
 }
+
+// Serve-loop idle cadence when no data is waiting: timers (heartbeat, timeouts) are
+// ticked about every 10 ms, while data wakes the loop immediately (pipe_wait.h).
+constexpr uint32_t kIdlePollMs = 10;
 
 }  // namespace
 
@@ -308,10 +313,12 @@ void IpcFrameInput::Run() {
                 }
                 break;
             }
-            // Stop() must stay bounded: sleep in small slices.
-            for (int slice = 0; slice < 10 && !stop_flag_; ++slice) {
-                Sleep(1);
-            }
+            // Stop() must stay bounded AND a frame must not wait for a whole timer tick.
+            // M1-T6 P2-2 (see pipe_wait.h): the previous unconditional 10 x Sleep(1) was a
+            // 156.25 ms poll period inside the Frame Server (Sleep(1) = one 15.625 ms tick
+            // there), so frames reached MF in batches with a 0..156 ms handoff. Now: return
+            // as soon as bytes arrive, otherwise tick about every 10 ms.
+            (void)WaitForPipeData(pipe, &stop_flag_, kIdlePollMs);
         }
         shutu_trace::Write("run: serve loop exit stop=%d dead=%d drop=%s",
                            (int)stop_flag_, (int)io_dead, core_.drop_reason());

@@ -9,6 +9,7 @@
 
 #include "../ipc/callback_budget.h"
 #include "../ipc/pipe_client.h"
+#include "../ipc/pipe_wait.h"
 #include "../ipc/placeholder_cache.h"
 #include "../ipc/shutu_trace.h"
 
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -290,7 +292,6 @@ void TestCopyPerfRingPlumbing() {
 
     const uint32_t w = 320, h = 240;
     std::vector<uint8_t> dest((size_t)w * h * 3 / 2);
-    uint64_t epoch = 0;
     bool is_new = false;
     DecodedEnvelope env_out{};
     CHECK(input.TryCopyLatest(dest.data(), (LONG)w, dest.size(),
@@ -514,6 +515,93 @@ void TestPlaceholderCache() {
     CHECK(serveNs < 10ULL * 1000 * 1000);
 }
 
+// P2-2 (real-machine 2026-11-24, run G1-20261116-155907-4428): the IPC read loop must react to
+// data within about a millisecond instead of sleeping a fixed budget. The old loop ended every
+// iteration with an unconditional 10 x Sleep(1) -- a 156.25 ms poll period inside the Frame
+// Server -- so frames reached MF in batches (handoff p50 58 ms / p95 142 ms; a direct
+// asynchronous pipe client sees 5-7 ms).
+void TestPipeWait() {
+    // A byte-mode pipe pair made in-process (the server end is the one being waited on).
+    const std::wstring name =
+        L"\\\\.\\pipe\\shutu-wait-test-" + std::to_wstring(GetCurrentProcessId());
+    HANDLE server = CreateNamedPipeW(
+        name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+        65536, 65536, 0, nullptr);
+    CHECK(server != INVALID_HANDLE_VALUE);
+    HANDLE client = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                OPEN_EXISTING, 0, nullptr);
+    CHECK(client != INVALID_HANDLE_VALUE);
+    CHECK(ConnectNamedPipe(server, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED);
+    volatile LONG stop = 0;
+    char buf[8];
+    DWORD got = 0;
+
+    // 1) Data already waiting: must return at once, not after a fixed sleep.
+    CHECK(WriteFile(client, "x", 1, nullptr, nullptr));
+    const uint64_t t0 = QpcNs();
+    CHECK(WaitForPipeData(server, &stop, 500) == PipeWait::Data);
+    const uint64_t immediateUs = (QpcNs() - t0) / 1000;
+    std::printf("pipe-wait: data-present return_us=%llu\n", (unsigned long long)immediateUs);
+    CHECK(immediateUs < 8000);  // the legacy loop needed >= 10 x Sleep(1) first
+    CHECK(ReadFile(server, buf, 1, &got, nullptr) && got == 1);
+
+    // 2) Silence: Timeout after about the budget -- never early, never a coarse-tick multiple.
+    const uint64_t t1 = QpcNs();
+    CHECK(WaitForPipeData(server, &stop, 30) == PipeWait::Timeout);
+    const uint64_t timeoutUs = (QpcNs() - t1) / 1000;
+    std::printf("pipe-wait: silence-30ms actual_us=%llu\n", (unsigned long long)timeoutUs);
+    CHECK(timeoutUs >= 20000);
+    CHECK(timeoutUs < 200000);
+
+    // 3) Data arriving mid-wait: returns Data shortly after the write.
+    std::thread writer([&] {
+        Sleep(5);
+        WriteFile(client, "y", 1, nullptr, nullptr);
+    });
+    const uint64_t t2 = QpcNs();
+    CHECK(WaitForPipeData(server, &stop, 1000) == PipeWait::Data);
+    const uint64_t wakeUs = (QpcNs() - t2) / 1000;
+    writer.join();
+    std::printf("pipe-wait: data-after-5ms return_us=%llu\n", (unsigned long long)wakeUs);
+    CHECK(wakeUs >= 3000);    // not before the data exists
+    CHECK(wakeUs < 30000);    // within a couple of fine slices, not the whole budget
+    CHECK(ReadFile(server, buf, 1, &got, nullptr) && got == 1);
+
+    // 4) Stop requested mid-wait: returns Stop promptly (Stop() must stay bounded).
+    std::thread stopper([&] {
+        Sleep(5);
+        InterlockedExchange(&stop, 1);
+    });
+    const uint64_t t3 = QpcNs();
+    CHECK(WaitForPipeData(server, &stop, 5000) == PipeWait::Stop);
+    const uint64_t stopUs = (QpcNs() - t3) / 1000;
+    stopper.join();
+    std::printf("pipe-wait: stop-after-5ms return_us=%llu\n", (unsigned long long)stopUs);
+    CHECK(stopUs >= 3000);
+    CHECK(stopUs < 30000);
+
+    // 5) Stop already raised: returns Stop without waiting at all.
+    const uint64_t t5 = QpcNs();
+    CHECK(WaitForPipeData(server, &stop, 500) == PipeWait::Stop);
+    CHECK((QpcNs() - t5) / 1000 < 8000);
+
+    CloseHandle(client);
+    CloseHandle(server);
+
+    // 6) FineTimer: a ~1 ms quantum regardless of the system timer resolution.
+    FineTimer timer;
+    const uint64_t t6 = QpcNs();
+    for (int i = 0; i < 20; ++i) {
+        timer.Sleep(1);
+    }
+    const uint64_t twentyMs = (QpcNs() - t6) / 1000;
+    std::printf("pipe-wait: fine-timer precise=%d 20x1ms actual_us=%llu\n",
+                (int)timer.precise(), (unsigned long long)twentyMs);
+    CHECK(twentyMs >= 16000);
+    CHECK(twentyMs < 120000);
+}
+
 void TestPerf() {
     TestPercentileHelpers();
     TestStagePerfSplit();
@@ -523,5 +611,6 @@ void TestPerf() {
     TestCopyPerfRingPlumbing();
     TestReqPerfRing();
     TestCallbackBudget();
+    TestPipeWait();
     TestTraceGating();
 }
