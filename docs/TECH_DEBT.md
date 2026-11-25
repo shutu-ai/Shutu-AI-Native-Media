@@ -137,6 +137,21 @@
 | 关闭证据 | run（G1）：长窗 req_over_budget=0 的 trace 或设计变更后的测试 |
 | 状态 | **OPEN（2026-11-24 登记）**——修复后 305,347 次回调中 2 次边际超出（最大 10.82ms） |
 
+
+### P2-6 · FrameStage 拷贝耗时统计出现整数下溢（copy_max ≈ u64 上限）
+
+| 字段 | 内容 |
+|---|---|
+| 问题 ID | P2-6 |
+| 严重程度 | **P2（中）**——统计完整性问题：perf 行的 stage copy avg/max 被污染，帧数据与预算判定不受影响 |
+| 来源 | M1-T6 部署 05c5f040 后的真机 trace（run `G1-20261116-155907-4428`，2026-11-25 14:45 两次 StopInternal perf 行：copy_avg_us=5.48e9、copy_max_us=1.84e16 ≈ u64 上限；同进程后续会话统计恢复正常 70–98µs） |
+| 关联代码 | `platforms/windows/virtual-camera/ipc/frame_stage.h`（`TryCopyLatest` 的 `RecordNs(copy_ns_total_, copy_ns_max_, copy_count_, QpcNs() - tc0)`）；新 DLL 才暴露——旧 DLL 同期 perf 行无此现象 |
+| 责任任务 | M2（连同 P2-5 一起重构计时） |
+| 验收标准 | ①定位下溢来源（嫌疑：某条路径上 `tc0` 与结束打点跨越了服务停止/重启边界，或 u32/u64 转换）；②`copy_max` 在任意负载下不出现 > 1s 的值；③perf 行统计与实际一致 |
+| 关闭证据 | run（G1）：修复后的长窗 trace 无下溢值 |
+| 状态 | **OPEN（2026-11-25 登记）**——下溢只污染统计；像素验证的交付帧完好；同进程后续会话统计自愈 |
+
+
 ## 索引
 
 | ID | 严重程度 | 责任任务 | 状态 | 建立 |
@@ -151,3 +166,4 @@
 | P2-3 | P2 | M2（需 ADR：OS Adapter 交互方式） | OPEN（2026-11-24 登记） | 2026-11-24 |
 | P2-4 | P2 | M1-T6（已修复）/ ADR-014 D4 | **FIXED**（2026-11-25 commit 8c9f345；进程 DACL 真机已验证，Frame Server 侧 trace 证据待采集） | 2026-11-24 |
 | P2-5 | P2 | M1-T8 / M2 | OPEN（2026-11-24 登记） | 2026-11-24 |
+| P2-6 | P2 | M2（与 P2-5 同批重构计时） | OPEN（2026-11-25 登记） | 2026-11-25 |
