@@ -44,6 +44,9 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+mod process_acl;
+pub use process_acl::{grant_process_query_access, process_dacl_grant_count, sddl_allow_sids};
+
 /// FFI 操作失败（op = 稳定操作名；code = Win32 LastError）。
 #[derive(Debug, Clone)]
 pub struct FfiError {
