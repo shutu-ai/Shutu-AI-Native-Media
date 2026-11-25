@@ -95,8 +95,11 @@
 | T12 | `ipc/pipe_client.h/.cpp` | 性能环泛化为嵌套 `NsRing`（`copy_ring_` / `req_ring_`）；新增 `RecordReqNs` / `req_perf()`；向 `TryCopyLatest` 传 `NowMs()` | — |
 | T13 | `ipc/shutu_trace.h` | trace 门由 `INIT_ONCE` 改为 interlocked 整数状态机（commit 3bc03f0，2026-11-23：Frame Server 0xC00000F1 四次崩溃的根因修复） | 诊断设施不得杀死媒体宿主 |
 | T14 | `shutu-tests/test_perf.cpp` | 新增 `TestStageStaleness`（10）、`TestPlaceholderCache`（~125）、`TestReqPerfRing`（7）、`TestCallbackBudget`（13）；合计 445 检查 | `serve_720p_us` ≈ 27–43µs；持锁压力 `wait_max` 0.39–0.68ms |
+| T15 | `ipc/pipe_wait.h`（新，2026-11-25） | `FineTimer`（高精度可等待计时器，~1ms 粒度，不改系统定时器精度）+ `WaitForPipeData`（数据到达 / 停止 / 超时任一先到） | P2-2：旧循环 `10×Sleep(1)` 在 Frame Server 进程里是 156.25ms 轮询周期（`Sleep(1)` = 15.625ms 节拍） |
+| T16 | `ipc/pipe_client.cpp` | 服务循环用 `WaitForPipeData(pipe, &stop_flag_, 10ms)` 取代无条件睡眠 | 交接时延 p50 58ms / p95 142ms 的根因；单元测试 7.78s → 8µs |
+| T17 | `runtime/device-bridge`（Rust 侧） | `spawn_server` 给自身进程 DACL 追加仅 `PROCESS_QUERY_LIMITED_INFORMATION` 的 ACE（ADR-014 D4） | 让本 DLL 的服务端映像核验（S3-1）在默认部署下可生效 |
 
-**已知残余（见 `docs/TECH_DEBT.md`）**：P2-2 交接时延（`pipe_client.cpp` 轮询读循环每轮无条件 `Sleep(1)×10`）、P2-3 RequestSample 无节流拉取、P2-5 回调预算残余（互斥锁上界非硬保证；305,347 次回调中 2 次边际超出）。
+**已知残余（见 `docs/TECH_DEBT.md`）**：P2-2 交接时延——已修复（T15/T16，commit 78e0e45），真机端到端复测待部署新 DLL；P2-3 RequestSample 无节流拉取（未修）；P2-5 回调预算残余（互斥锁上界非硬保证；305,347 次回调中 2 次边际超出，未修）。
 
 ## 5. 构建/复现
 

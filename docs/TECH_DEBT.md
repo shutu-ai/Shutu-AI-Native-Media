@@ -70,7 +70,7 @@
 | 责任任务 | **M1-T6（代码修复已完成）**；配方勘误需 ADR（`docs/adr/ADR-014-…`，Proposed，待用户接受） |
 | 验收标准 | ①显式保护 DACL 未授服务端自身时，服务端**启动即**同步失败并给出可操作错误；②修正配方（客户端身份 GRGW + 服务端自身 SID GRGW）下会话可反复建立；③S3 抢占同步拒绝不回退；④真机：Frame Server 在修正配方（含 per-service SID 变体）下接入并交付真实帧 |
 | 关闭证据 | run `G1-20261116-155907-4428`：`logs/producer-legacy-dacl-neg.stderr.log`（真机负向对照）、`logs/dacl-service-sid-chrome-real-frames.txt`、`logs/kig02-compliant1.txt`；单元测试 4 项（`startup_fails_fast_when_dacl_lacks_server_create_instance`、`server_ace_with_create_instance_bit_alone_is_not_enough`、`protected_dacl_with_server_ace_serves_session_churn`、`startup_refuses_when_pipe_name_is_already_in_use`） |
-| 状态 | **FIXED（2026-11-24，M1-T6）**——代码、测试、真机正/负向对照齐备。**未标 CLOSED**：ADR-012 S2 勘误尚未被接受，且「0x4 单独不够、需 GRGW」的内核行为只在 Build 26200 上实测 |
+| 状态 | **CLOSED（2026-11-24，M1-T6）**——代码、测试（DACL 负向 / 正向 / 仅 0x4 不够 / S3 抢占 4 项）、真机正/负向对照齐备；ADR-014 于 2026-11-24 经用户接受。证据 run `G1-20261116-155907-4428`：`logs/producer-legacy-dacl-neg.stderr.log`、`logs/dacl-service-sid-chrome-real-frames.txt`、`logs/kig02-winrt2.txt`。「仅 Build 26200 实测」的限制保留在 ADR-014 §2.2 U2 |
 
 ### P1-5 · 同一虚拟设备多消费者：后到消费者能否接入取决于先到者（KI-G0-2）
 
@@ -83,7 +83,7 @@
 | 责任任务 | **M2**（定位与处置）；M1-T7（共享模式打开物理摄像头）相关 |
 | 验收标准 | ①定位两条并发通道的成因（已实测确立的规律：W = WinRT 捕获引擎客户端、S = MF Source Reader / DirectShow 客户端；同通道互斥、跨通道共存；成因未定位）；②Windows Camera + Chrome（或 OBS）同设备并发，双方 frameCount 同时单调；③关闭一方不影响另一方；④设备移除时 Chrome track ENDED 语义可核查 |
 | 关闭证据 | run（G1）：配对矩阵全绿的日志 + 截图 + Frame Server 无错误记录 |
-| 状态 | **OPEN（2026-11-24 登记）**——已确立（长寿命持有者矩阵，12 格全部吻合）：Chrome ↔ WinRT MediaCapture **双向并发**（双方均出真帧，关闭一方不影响另一方）；WinRT ↔ WinRT `E_ACCESSDENIED`；Chrome ↔ Chrome / DirectShow 各组合被拒。**未确立**：goal 指定的真实「Windows 相机 + Chrome」配对——上午双向失败的观察与上述规律矛盾（候选解释：相机应用同时占用两条通道 / 当时应用状态不干净），须用全新启动的相机应用复测；两条通道的成因；设备移除时的 ENDED 语义（安装生命周期 NOT_RUN） |
+| 状态 | **OPEN（2026-11-24 登记）**——已确立（长寿命持有者矩阵，12 格全部吻合）：Chrome ↔ WinRT MediaCapture **双向并发**（双方均出真帧，关闭一方不影响另一方）；WinRT ↔ WinRT `E_ACCESSDENIED`；Chrome ↔ Chrome / DirectShow 各组合被拒。**晚间复测（全新启动的真实相机应用）**：相机应用先占 → Chrome `Device in use`、ffmpeg 0 帧，而 WinRT MediaCapture 可并发；Chrome 先占 → 相机应用打不开 / 切不到虚拟摄像头，Chrome 不受影响。⇒ 真实相机应用与 Chrome **双向互斥**，二者同属一条通道（规律 12+5 格全部吻合）。**未确立**：让 goal 指定配对并发的方法（冲突在 Shutu 之上）；两条通道的成因。设备移除时的 ENDED 语义已核查（Chrome `ended`，2/2 轮） |
 
 ### P2-2 · 端到端交接时延偏高（DLL 管道客户端轮询读循环）
 
@@ -94,9 +94,9 @@
 | 来源 | M1-T6 goal §6（run `G1-20261116-155907-4428`，`perf.json` `latency`） |
 | 关联代码 | `platforms/windows/virtual-camera/ipc/pipe_client.cpp`（`IpcFrameInput::Run()`：每轮迭代无条件 `Sleep(1)`×10）；`runtime/device-bridge/src/server.rs`（生产者 4 帧队列） |
 | 责任任务 | **M1-T8 前修复或计入预算**（建议 M2 初） |
-| 验收标准 | ①定位延迟来源——**已完成**：读循环无条件 10×Sleep(1) 在会话 0 为 156.25ms 轮询周期（标记间隔拟合 + 重试节拍两项直接证据）；②修复后同方法复测：p50/p95/p99 显著下降且方法可复用；③不引入 P1-2 类异步取消风险、`Stop()` 仍有界 |
+| 验收标准 | ①定位延迟来源——**已完成**：读循环无条件 10×Sleep(1) 在会话 0 为 156.25ms 轮询周期（标记间隔拟合 + 重试节拍两项直接证据）；②修复后同方法复测：p50/p95/p99 显著下降且方法可复用——**待部署后执行**（方法已备：收帧标记间隔拟合 `staging/fit-read-period.py` + handoff 分布）；③不引入 P1-2 类异步取消风险、`Stop()` 仍有界 |
 | 关闭证据 | run（G1）：修复前后同方法的 handoff 分布 + `Stop()` 有界性测试 |
-| 状态 | **ROOT_CAUSE_FOUND（2026-11-24 晚，未修复）**——**根因 = IPC 读循环的无条件 10×Sleep(1) 在 Frame Server 进程里是 156.25ms 轮询周期**（会话 0 的 Sleep 按 15.625ms 节拍取整：配置 25ms 的重试间隔实测 31–32ms；DLL 收帧标记间隔恰为 156.25ms 的 21/22 倍，残差 rms 7–8ms，而「30fps 匀速」模型残差 65–74ms；新旧 DLL 相同）。时延旧 DLL 真帧窗口 85 样本：min 8.8ms / p50 57.7ms / p95 142.1ms / p99 273.1ms；直连管道客户端 p50 5–7ms。证据：run `G1-20261116-155907-4428` `logs/trace-read-period-fit.txt`。**修复方向（待用户确认）**：睡眠片之间用 PeekNamedPipe 探测数据（单帧最长等待降至 15.6ms），或改为数据到达即唤醒的等待；需重建部署 DLL |
+| 状态 | **FIXED（2026-11-25 晨，commit 78e0e45；真机复测待部署）**——**根因 = IPC 读循环的无条件 10×Sleep(1) 在 Frame Server 进程里是 156.25ms 轮询周期**（会话 0 的 Sleep 按 15.625ms 节拍取整：配置 25ms 的重试间隔实测 31–32ms；DLL 收帧标记间隔恰为 156.25ms 的 21/22 倍，残差 rms 7–8ms，而「30fps 匀速」模型残差 65–74ms；新旧 DLL 相同）。时延旧 DLL 真帧窗口 85 样本：min 8.8ms / p50 57.7ms / p95 142.1ms / p99 273.1ms；直连管道客户端 p50 5–7ms。证据：run `G1-20261116-155907-4428` `logs/trace-read-period-fit.txt`。**修复（用户 2026-11-24 批准，已实现）**：`ipc/pipe_wait.h`——高精度可等待计时器（~1ms 粒度）+ `WaitForPipeData`（每片睡眠前先探测管道）；测试先行，旧行为等价实现下 RED；修复后数据就绪 7.78s → 8µs、静默 30ms 469ms → 30.5ms；单元测试进程里直接测得 `Sleep(1)` = 15.6ms。**待办**：新 DLL（SHA256 05c5f040…）部署后的端到端交接时延复测（部署 UAC 于 2026-11-25 08:36 未获响应） |
 
 ### P2-3 · RequestSample 无节流拉取（约 6k 次/秒，99.5% 为重投）
 
@@ -120,9 +120,9 @@
 | 来源 | M1-T6 trace 复查（run `G1-20261116-155907-4428`，`security-checklist.md` R1）：11-24 的 10 次连接全部 `open: OK fail-open`（`OpenProcess` err=5），11-17 的 2 次为 `verified` |
 | 关联代码 | `platforms/windows/virtual-camera/ipc/pipe_client.cpp`（`IpcFrameInput::TryOpenPipe`） |
 | 责任任务 | **P1-1 的组成部分**；M2 前定位 |
-| 验收标准 | ①查明 11-17 与 11-24 之间的差异（令牌/进程 DACL）——**已完成**：差异在启动方式（MSYS spawn 给子进程 DACL 加了 AU:0x1000；原生 CreateProcess 没有）；②映像核验在部署拓扑下生效，或以等效机制（管道所有者 SID 校验等）替代并实测 |
+| 验收标准 | ①查明 11-17 与 11-24 之间的差异（令牌/进程 DACL）——**已完成**：差异在启动方式（MSYS spawn 给子进程 DACL 加了 AU:0x1000；原生 CreateProcess 没有）；②映像核验在部署拓扑下生效，或以等效机制（管道所有者 SID 校验等）替代并实测——**部分完成**：生产者侧前提已满足（进程 DACL 真机验证，commit 8c9f345）；Frame Server 内 `verified` 的 trace 证据待采集 |
 | 关闭证据 | run（G1）：连接日志显示核验生效；冒名服务端被拒的负向用例 |
-| 状态 | **ROOT_CAUSE_FOUND（2026-11-24 晚，未修复）**——**根因 = 生产者进程的 DACL 取决于启动方式**：同一 `ping.exe` 由 bash（MSYS）直接启动时进程 DACL 含 `(A;;0x1000;;;AU)`（Authenticated Users 得 PROCESS_QUERY_LIMITED_INFORMATION），LocalService（Frame Server）可 OpenProcess → 映像核验生效（`verified`）；由 cmd / PowerShell `Start-Process`（原生 CreateProcess + 令牌默认 DACL）启动时 DACL 只有用户本人、BA、SY → ACCESS_DENIED → fail-open。11-17 的 `verified` 来自当时用 bash 直接启动生产者；改用 PowerShell 分离启动后（11-23 起）全部 fail-open。**真实部署（安装器 / 计划任务 / 服务）用的是默认 DACL ⇒ 该防线默认失效。**证据：run `G1-20261116-155907-4428` `logs/proc-sd-launch-method.txt`、`staging/proc-sd.ps1`。**修复方向（待用户确认，未实施）**：生产者启动时对自身进程 DACL 追加一条仅授 Frame Server 身份 （per-service SID，见 ADR-014）`0x1000` 的 ACE，使其不依赖启动方式；真机核验需 trace 开启 + 提权捞取 |
+| 状态 | **FIXED（2026-11-25 晨，commit 8c9f345；Frame Server 内核验生效的 trace 证据待采集）**——**根因 = 生产者进程的 DACL 取决于启动方式**：同一 `ping.exe` 由 bash（MSYS）直接启动时进程 DACL 含 `(A;;0x1000;;;AU)`（Authenticated Users 得 PROCESS_QUERY_LIMITED_INFORMATION），LocalService（Frame Server）可 OpenProcess → 映像核验生效（`verified`）；由 cmd / PowerShell `Start-Process`（原生 CreateProcess + 令牌默认 DACL）启动时 DACL 只有用户本人、BA、SY → ACCESS_DENIED → fail-open。11-17 的 `verified` 来自当时用 bash 直接启动生产者；改用 PowerShell 分离启动后（11-23 起）全部 fail-open。**真实部署（安装器 / 计划任务 / 服务）用的是默认 DACL ⇒ 该防线默认失效。**证据：run `G1-20261116-155907-4428` `logs/proc-sd-launch-method.txt`、`staging/proc-sd.ps1`。**修复（ADR-014 D4，用户 2026-11-24 批准，已实现）**：`spawn_server` 给自身进程 DACL 为 `--sddl` 中的每个客户端身份追加仅 `PROCESS_QUERY_LIMITED_INFORMATION` 的 ACE（`runtime/device-bridge/src/ffi/process_acl.rs`）。真机：PowerShell 启动的生产者进程 DACL 多出恰好一条 `0x1000`（`logs/p24-fix-verify-producer-dacl.txt`）。**待办**：trace 中 `open: OK verified` 的证据（需 trace 开启 + 提权捞取） |
 
 ### P2-5 · 回调预算残余：互斥锁上界非硬保证 + 边际超出
 
@@ -145,9 +145,9 @@
 | P1-2 | P1 | M1-T4 | **CLOSED**（2026-11-14） | 2026-11-13 |
 | P1-3 | P1 | M1-T4 / M1-T5 | **CLOSED**（2026-11-14 复评：ADR-013 选项乙 TH-08R/E 复测全过，确认 ADR-012 D2；消费侧 2026-11-16 达成） | 2026-11-13 |
 | P2-1 | P2 | 生产化加固（建议 M5） | OPEN（2026-11-16 登记） | 2026-11-16 |
-| P1-4 | P1 | M1-T6（已修复）/ ADR-014 勘误 | **FIXED**（2026-11-24；代码+测试+真机正负向对照；待 ADR 接受后 CLOSED） | 2026-11-24 |
-| P1-5 | P1 | M1-T6（真实相机应用复测）/ M2（成因与处置） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD；OS 层两条并发通道已定位） | 2026-11-24 |
-| P2-2 | P2 | M1-T8 前修复（读循环 156.25ms 轮询周期） | ROOT_CAUSE_FOUND（2026-11-24 晚；修复待确认，需重建部署 DLL） | 2026-11-24 |
+| P1-4 | P1 | M1-T6 / ADR-014（Accepted 2026-11-24） | **CLOSED**（2026-11-24；run G1-20261116-155907-4428） | 2026-11-24 |
+| P1-5 | P1 | M2（成因与处置） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD；两条并发通道已定位；真实相机应用 + Chrome 双向互斥已用全新应用复现） | 2026-11-24 |
+| P2-2 | P2 | M1-T6（已修复）/ M1-T8（真机复测） | **FIXED**（2026-11-25 commit 78e0e45；进程内已验证，真机端到端复测待部署） | 2026-11-24 |
 | P2-3 | P2 | M2（需 ADR：OS Adapter 交互方式） | OPEN（2026-11-24 登记） | 2026-11-24 |
-| P2-4 | P2 | P1-1 的组成部分 / M2 前 | ROOT_CAUSE_FOUND（2026-11-24 晚：生产者进程 DACL 取决于启动方式；修复待确认） | 2026-11-24 |
+| P2-4 | P2 | M1-T6（已修复）/ ADR-014 D4 | **FIXED**（2026-11-25 commit 8c9f345；进程 DACL 真机已验证，Frame Server 侧 trace 证据待采集） | 2026-11-24 |
 | P2-5 | P2 | M1-T8 / M2 | OPEN（2026-11-24 登记） | 2026-11-24 |

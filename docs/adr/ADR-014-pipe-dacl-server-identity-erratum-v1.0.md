@@ -1,6 +1,6 @@
 # ADR-014 · 管道 DACL 配方勘误与服务端自授权（ADR-012 S2 修订；U1 判定）
 
-> **状态**：Proposed（2026-11-24，依据 M1-T6 run `G1-20261116-155907-4428` 的真机取证；**待用户接受**——未接受前 ADR-012 原文不变，但与现实不符这一事实以本草案与 `docs/TECH_DEBT.md` P1-4 为准）
+> **状态**：Accepted（2026-11-24，用户确认；依据 M1-T6 run `G1-20261116-155907-4428` 的真机取证）
 > **影响范围**：ADR-012 §2.2（U1 判定）与 §3 D3（S1/S2 的 DACL 配方表述）；`runtime/device-bridge/src/server.rs`（启动同步自检，已实现并测试）；生产者的 `--sddl` 部署配方；`docs/TECH_DEBT.md`（P1-1 / P1-4 / P2-4）；架构基线 v1.0 **文件零改动**
 > **修订性质**：对既有 ADR 配方的修订；**不降低任何安全门槛**（新增启动自检，并给出比 ADR-012 当时更紧的 DACL 主体）
 > **取代**：无
@@ -35,7 +35,7 @@ M1-T6 的故障注入（goal §5.4「模拟 Pipe 断线……服务启动延迟�
 
 ## 3. 决策
 
-### D1 · DACL 必须包含服务端自身身份的 GRGW ACE（Proposed）
+### D1 · DACL 必须包含服务端自身身份的 GRGW ACE（Accepted）
 
 - 部署配方修订为：`D:P(A;;GRGW;;;<client identity>)(A;;GRGW;;;<server identity SID>)`。
 - `<client identity>` 取 U1 判定的更紧者：**`NT SERVICE\FrameServer`（per-service SID）**；`S-1-5-19` 仅作为回退（V7 of ADR-012：SERVICE_SID_TYPE = UNRESTRICTED 的环境才可用 per-service SID）。
@@ -47,14 +47,21 @@ M1-T6 的故障注入（goal §5.4「模拟 Pipe 断线……服务启动延迟�
 - 自检使用**独立的探针管道名 + 同一 SDDL**，不在真实管道上建后即丢（V5）。
 - 自检失败即拒绝启动：没有该权限的服务端在首个会话后必然失聪，继续运行只会给不存在的监听推帧。
 
-### D3 · 默认部署 DACL 采用 per-service SID 变体（Proposed）
+### D3 · 默认部署 DACL 采用 per-service SID 变体（Accepted）
 
 - 依据 V4。收益：不再放行同机其他以 LocalService 运行的进程/计划任务（ADR-012 S1 所述风险）。
 - 约束：应用层握手仍为强制附加层，不因 DACL 收紧而放宽。
 
+### D4 · 生产者须让 Frame Server 身份能读取自己的映像名（Accepted，2026-11-24 用户确认）
+
+- **事实 V8**：ADR-012 S3 要求客户端「以 `GetNamedPipeServerProcessId` 校验服务端 PID 并验证其映像路径」。该核验能否生效取决于**生产者进程的 DACL**：bash（MSYS）启动的进程 DACL 含 `(A;;0x1000;;;AU)`，LocalService 可 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`；由 cmd / PowerShell / 安装器 / 计划任务启动（令牌默认 DACL：本人、Administrators、SYSTEM）则被拒 ⇒ DLL 走 fail-open 分支（run decision.md「R1 / P2-4 根因定位」，`logs/proc-sd-launch-method.txt`）。**即默认部署下 S3 的客户端映像核验是失效的**，早期 run 的「verified」是 MSYS 启动方式的巧合。
+- **决策**：`spawn_server` 在给出显式 `--sddl` 时，对**自身进程**的 DACL 追加 allow-ACE，为该 SDDL 中出现的每个 SID 授予且仅授予 `PROCESS_QUERY_LIMITED_INFORMATION`（0x1000）；已存在则不重复。仅修改自己的进程 DACL（`SetSecurityInfo(GetCurrentProcess())`），不触碰任何其他对象；不新增任何 SID（授予对象 = 管道 DACL 已授权的客户端身份集合）。
+- **边界**：这只让 S3 的核验*可以*生效；核验逻辑本身（`TryOpenPipe`）不变。未给出 `--sddl`（仅测试允许的默认 DACL）时不做修改。
+- **未验证部分**：「Frame Server 内核验确实由 fail-open 转为 verified」需要 trace 开启 + 提权捞取的真机证据（截至接受时尚未取得，见 run decision.md）。
+
 ## 4. 挂接项
 
-- `docs/TECH_DEBT.md`：**P1-4**（本 ADR 的事实与修复；FIXED，待本 ADR 接受后 CLOSED）、**P1-1**（U1 实测通过；跨用户负向未测，OPEN）、**P2-4**（映像核验 fail-open，OPEN）。
+- `docs/TECH_DEBT.md`：**P1-4**（本 ADR 的事实与修复；2026-11-24 用户接受本 ADR 后 CLOSED）、**P1-1**（U1 实测通过；跨用户负向未测，OPEN）、**P2-4**（映像核验 fail-open：根因已定位，按 D4 修复）。
 - 后续任务约束：M2 的安装器/服务化部署须按 D1 生成 DACL（服务端身份 = 安装时确定的服务账户/用户 SID）；修改 `--sddl` 的默认值属部署配置变更，随安装器任务走 SYS_CHANGE。
 
 ## 5. 对基线的影响与变更控制
