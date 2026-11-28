@@ -26,6 +26,20 @@ impl TestPattern {
     }
 }
 
+/// 帧源类型（M1-T7：统一媒体输入抽象——两个源走同一 builder / appsink /
+/// FrameSink 语义，仅 source 元素不同；任务书 §3.4）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceSpec {
+    /// 合成测试卡（videotestsrc，M1-T2 既有行为；备用源）。
+    Synthetic,
+    /// 物理摄像头（mfvideosrc；`device_path` = MF 设备符号链接，来自
+    /// [`crate::camera::discover_physical_cameras`]——虚拟设备已在该层排除）。
+    Physical {
+        /// MF 设备符号链接（device-path）。
+        device_path: String,
+    },
+}
+
 /// 视频测试管线配置。
 ///
 /// `consume_delay_us` 为共享句柄（Clone 共享同一原子量），可在运行中调整。
@@ -33,7 +47,9 @@ impl TestPattern {
 pub struct PipelineConfig {
     /// 视频规格（固定 caps 来源；默认 [`FramePolicy::TARGET_720P30`] = 1280x720@30 NV12）。
     pub policy: FramePolicy,
-    /// 合成图案（确定性构图）。
+    /// 帧源类型（M1-T7：Synthetic = 测试卡；Physical = 物理摄像头）。默认 Synthetic。
+    pub source: SourceSpec,
+    /// 合成图案（仅 `SourceSpec::Synthetic` 使用）。
     pub pattern: TestPattern,
     /// queue max-size-buffers（缓冲条数上限）。
     pub queue_max_buffers: u32,
@@ -57,6 +73,7 @@ impl PipelineConfig {
     pub fn default_720p30() -> Self {
         Self {
             policy: FramePolicy::TARGET_720P30,
+            source: SourceSpec::Synthetic,
             pattern: TestPattern::Smpte,
             queue_max_buffers: 4,
             queue_max_bytes: 8 * 1024 * 1024,

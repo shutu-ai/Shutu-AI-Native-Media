@@ -1,32 +1,50 @@
-//! gst-pipe-server — 真实 GStreamer 管线帧源 → Named Pipe（M1-T6，goal §2）。
+//! gst-pipe-server — 真实 GStreamer 管线帧源 → Named Pipe（M1-T6 建链，M1-T7 双源）。
 //!
-//! 链路（用户批准的最小 FrameSink 扩展，gst-adapter 仍是唯一 GStreamer 平面）：
-//! `videotestsrc(smpte,is-live) → videoconvert → capsfilter(NV12 WxH@fps)`
+//! 链路（gst-adapter 是唯一 GStreamer 平面；FrameSink 委托构造）：
+//! `源(videotestsrc|mfvideosrc) → videoconvert → capsfilter(NV12 WxH@fps)`
 //! `→ queue(leaky=downstream) → appsink → [SinkFrame] → FrameEnvelope → 服务器有界队列`
 //!
-//! 与 pipe-server（M1-T4 合成字节图案）的区别：帧数据来自真实 GStreamer
-//! 映射缓冲——端到端验收（AGENTS §4）不得以合成字节帧替代本入口。
+//! M1-T7 新增（任务书 §3.2–3.6）：
+//! - `--source synthetic|physical`（默认 synthetic）；`--device <MF设备路径>`
+//!   （physical 必填；经 discovery 校验且虚拟设备已在枚举层排除——防自采集递归）。
+//! - 源切换：stdin `switch physical|synthetic`——generation 加一、seq 归零重计；
+//!   切换时延/降级计数随退出 JSON 输出（任务书 §3.5）。
+//! - 授权状态机（media_core::capture_auth）：stdin `auth grant|revoke`；revoke
+//!   立即停物理采集回测试卡；grant 后按授权策略恢复物理采集。物理源**必须显式
+//!   授权**（启动 `--source physical` 或 stdin `auth grant`）。
+//! - 故障降级：看门狗轮询物理管线状态，Error 即 `device_lost` + 自动回测试卡。
 //!
 //! 用法：
 //! ```text
 //! gst-pipe-server --name <\\.\pipe\x> [--width 1280 --height 720 --fps 30]
-//!                 [--frames N]  （0 = 无限运行，Ctrl-C 优雅收尾；taskkill = 硬杀，故障注入用）
-//!                 [--sddl <SDDL>]（缺省 = 属主 GRGW——负向 fail-closed 实测用；
-//!                                  真机部署必须显式授 LocalService，见 ADR-012 S2）
+//!                 [--frames N]  （0 = 无限运行，Ctrl-C/stdin quit 优雅收尾；taskkill = 硬杀）
+//!                 [--sddl <SDDL>]（缺省 = 属主 GRGW——负向 fail-closed 实测用）
 //!                 [--generation 1]
+//!                 [--source synthetic|physical] [--device <MF设备路径>]
 //! ```
 //! 优雅收尾输出单行 JSON 指标；硬杀无输出（故障注入预期）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use device_bridge::control as ctl;
 use device_bridge::ffi;
 use device_bridge::server::{spawn_server, ServerConfig};
-use gst_adapter::{FrameSink, PipelineConfig, TestVideoPipeline};
+use device_bridge::source_manager::{SourceError, SourceKind, SourceManager, SourceManagerStats};
+use gst_adapter::{FrameSink, PipelineConfig};
+use media_core::capture_auth::{CaptureAuthMachine, CaptureAuthState};
 use media_core::policy::{FramePolicy, PixelFormat};
 use media_core::prelude::{EnvelopePixelFormat, FrameEnvelope, PlaneLayout};
+
+/// 源选择参数（CLI 级）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceArg {
+    /// 合成测试卡（默认；备用源）。
+    Synthetic,
+    /// 物理摄像头（显式授权语义：传递本参数即授权采集）。
+    Physical,
+}
 
 struct Args {
     name: String,
@@ -36,6 +54,8 @@ struct Args {
     height: u16,
     sddl: Option<String>,
     generation: u64,
+    source: SourceArg,
+    device: Option<String>,
 }
 
 /// 手工参数解析（无 clap——依赖最小化，SBOM 封版前不新增）。
@@ -51,6 +71,8 @@ fn parse_args() -> Result<Args, String> {
     let mut height = 720u16;
     let mut sddl: Option<String> = None;
     let mut generation = 1u64;
+    let mut source = SourceArg::Synthetic;
+    let mut device: Option<String> = None;
     let mut i = 0;
     let val = |argv: &[String], i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -71,9 +93,24 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--generation 非法")?
             }
+            "--source" => {
+                let v = val(&argv, &mut i)?;
+                source = match v.as_str() {
+                    "synthetic" => SourceArg::Synthetic,
+                    "physical" => SourceArg::Physical,
+                    other => return Err(format!("--source 非法（synthetic|physical）: {other}")),
+                };
+            }
+            "--device" => device = Some(val(&argv, &mut i)?),
             other => return Err(format!("未知参数 {other}")),
         }
         i += 1;
+    }
+    if matches!(source, SourceArg::Physical) && device.is_none() {
+        return Err("--source physical 需要 --device <MF设备路径>（用枚举工具取得）".to_string());
+    }
+    if matches!(source, SourceArg::Synthetic) && device.is_some() {
+        return Err("--device 仅在 --source physical 下有效".to_string());
     }
     Ok(Args {
         name: device_bridge::client::full_pipe_name(name.ok_or_else(|| "缺少 --name".to_string())?),
@@ -83,6 +120,8 @@ fn parse_args() -> Result<Args, String> {
         height,
         sddl,
         generation,
+        source,
+        device,
     })
 }
 
@@ -95,6 +134,62 @@ struct ProducerAcc {
     evicted: u64,
     /// (qpc_ns 打点, 缓冲 pts_ns, map_size) —— 时延分解与几何核验用。
     samples: Vec<(u64, u64, u64)>,
+}
+
+/// stdin 命令（操作者本地控制面；不改 Named Pipe 协议——任务书「不重构 IPC」）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StdinCmd {
+    SwitchSynthetic,
+    SwitchPhysical,
+    AuthGrant,
+    AuthRevoke,
+    Quit,
+}
+
+fn parse_stdin_cmd(line: &str) -> Result<StdinCmd, String> {
+    match line.trim() {
+        "switch synthetic" => Ok(StdinCmd::SwitchSynthetic),
+        "switch physical" => Ok(StdinCmd::SwitchPhysical),
+        "auth grant" => Ok(StdinCmd::AuthGrant),
+        "auth revoke" => Ok(StdinCmd::AuthRevoke),
+        "quit" => Ok(StdinCmd::Quit),
+        other => Err(format!(
+            "未知命令 {other:?}（可用: switch physical|synthetic, auth grant|revoke, quit）"
+        )),
+    }
+}
+
+/// 命令处理后的切换目标信号（auth 段产出；manager 段消费）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTarget {
+    Synthetic,
+    Physical,
+}
+
+/// 物理源授权前置校验 + 状态推进（严格：未授权的物理切换被拒绝，不静默授权）。
+/// Unavailable（看门狗 device_lost 后）→ device_restored + activate = 按授权
+/// 策略恢复采集（任务书 §3.5/§3.6）。
+fn ensure_physical_allowed(machine: &mut CaptureAuthMachine) -> Result<(), String> {
+    match machine.state() {
+        CaptureAuthState::Authorized => machine
+            .activate()
+            .map(|_| ())
+            .map_err(|e| format!("activate 失败: {e}")),
+        CaptureAuthState::Active => Ok(()),
+        CaptureAuthState::Unavailable => machine
+            .device_restored()
+            .map_err(|e| format!("device_restored 失败: {e}"))
+            .and_then(|_| {
+                machine
+                    .activate()
+                    .map(|_| ())
+                    .map_err(|e| format!("activate 失败: {e}"))
+            }),
+        CaptureAuthState::Unauthorized | CaptureAuthState::Revoked => Err(format!(
+            "物理源未授权（当前 {:?}）：先执行 auth grant（任务书 §3.6 显式授权）",
+            machine.state()
+        )),
+    }
 }
 
 async fn serve(args: Args) -> Result<String, String> {
@@ -124,16 +219,59 @@ async fn serve(args: Args) -> Result<String, String> {
     });
 
     let acc = Arc::new(Mutex::new(ProducerAcc::default()));
-    let seq = Arc::new(AtomicU64::new(0));
     let duration_ns = 1_000_000_000u64 / u64::from(args.fps.max(1));
-    let (w, h) = (u32::from(args.width), u32::from(args.height));
-    let generation = args.generation;
+
+    // 物理源授权（启动即显式授权语义；--source physical = 操作者授权采集）。
+    // Arc<Mutex<>>：主循环（stdin 命令）与看门狗共享；锁序约定——auth 与 manager
+    // 永不同时持有（先取 auth 推进状态并释放，再取 manager 切换）。
+    let auth = Arc::new(Mutex::new(CaptureAuthMachine::new()));
+    let initial_kind = match (&args.source, &args.device) {
+        (SourceArg::Physical, Some(device)) => {
+            // discovery 校验：设备必须在物理列表（虚拟已排除；防自采集递归）。
+            let (cams, excluded) =
+                gst_adapter::discover_physical_cameras().map_err(|e| format!("枚举失败: {e}"))?;
+            if !cams.iter().any(|c| &c.device_path == device) {
+                return Err(format!(
+                    "--device 不在物理枚举中（虚拟排除计数={excluded}；可用设备={}）",
+                    cams.iter()
+                        .map(|c| c.display_name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            {
+                let mut guard = auth.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.grant().map_err(|e| format!("授权失败: {e}"))?;
+                guard.activate().map_err(|e| format!("激活失败: {e}"))?;
+            }
+            SourceKind::Physical {
+                device_path: device.clone(),
+            }
+        }
+        _ => SourceKind::Synthetic,
+    };
+
+    // 会话先于采集（有界 10s）——无消费者时快速失败（M1-T6 运维语义保持）；
+    // 帧按实时语义推送（无会话期间按丢弃计，绝不为未来会话缓存陈旧帧）。
+    let session_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while handle.registered_sessions() == 0 {
+        if tokio::time::Instant::now() >= session_deadline {
+            return Err("等待会话超时（10s）".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 共享账本原子量（manager 与帧汇闭包同源）。
+    let gen_shared = Arc::new(AtomicU64::new(args.generation));
+    let seq_shared = Arc::new(AtomicU64::new(0));
 
     let h_cb = handle.clone();
     let acc_cb = Arc::clone(&acc);
-    let seq_cb = Arc::clone(&seq);
+    let gen_cb = Arc::clone(&gen_shared);
+    let seq_cb = Arc::clone(&seq_shared);
     let sink: FrameSink = Arc::new(move |f: &gst_adapter::SinkFrame<'_>| {
         let s = seq_cb.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = gen_cb.load(Ordering::Relaxed);
         let pts = ffi::qpc_now_ns().unwrap_or(0);
         let env = FrameEnvelope {
             seq: s,
@@ -179,8 +317,8 @@ async fn serve(args: Args) -> Result<String, String> {
     });
 
     let policy = FramePolicy {
-        width: w,
-        height: h,
+        width: u32::from(args.width),
+        height: u32::from(args.height),
         fps: args.fps,
         format: PixelFormat::Nv12,
     };
@@ -188,43 +326,238 @@ async fn serve(args: Args) -> Result<String, String> {
         policy,
         ..PipelineConfig::default_720p30()
     };
-    let pipeline = TestVideoPipeline::build_with_frame_sink(pconf, Some(sink))
-        .map_err(|e| format!("pipeline: {e}"))?;
+    let manager = Arc::new(Mutex::new(
+        SourceManager::with_atomics(
+            initial_kind,
+            pconf,
+            Arc::clone(&sink),
+            Arc::clone(&gen_shared),
+            Arc::clone(&seq_shared),
+        )
+        .map_err(|SourceError(e)| format!("source manager: {e}"))?,
+    ));
 
-    // 等待会话建立（有界 10s）——与 pipe-server 相同语义。
-    // 等「注册」（registered_sessions，握手完成并挂上扇出队列）而非
-    // accept 计数：多会话语义下注册前的 push 按实时丢弃，不等注册会
-    // 白丢开头若干帧（M1-T6 KI-G0-2）。
-    let session_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while handle.registered_sessions() == 0 {
-        if tokio::time::Instant::now() >= session_deadline {
-            return Err("等待会话超时（10s）".to_string());
+    // stdin 命令通道（操作者本地控制面）。
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<StdinCmd>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) if l.trim().is_empty() => continue,
+                Ok(l) => match parse_stdin_cmd(&l) {
+                    Ok(cmd) => {
+                        let is_quit = matches!(cmd, StdinCmd::Quit);
+                        if cmd_tx.send(cmd).is_err() || is_quit {
+                            return; // 主循环已退出 / quit 已投递
+                        }
+                    }
+                    Err(e) => eprintln!("[stdin] {e}"),
+                },
+                Err(_) => return, // stdin 关闭：守护线程退出
+            }
+        }
+    });
+
+    // Ctrl-C → 优雅退出标记（与 stdin quit 等效）。
+    let quit = Arc::new(AtomicBool::new(false));
+    {
+        let quit_cb = Arc::clone(&quit);
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            quit_cb.store(true, Ordering::Relaxed);
+        });
+    }
+
+    // 看门狗：物理管线 Error → device_lost + 自动降级回测试卡（任务书 §3.5/§3.7）。
+    // 锁序：检查（manager 短锁）→ auth 推进（auth 短锁）→ 降级切换（manager 短锁）。
+    {
+        let mgr = Arc::clone(&manager);
+        let auth_cb = Arc::clone(&auth);
+        let quit_cb = Arc::clone(&quit);
+        tokio::spawn(async move {
+            while !quit_cb.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let errored = {
+                    let Ok(m) = mgr.lock() else {
+                        continue;
+                    };
+                    matches!(m.kind(), SourceKind::Physical { .. })
+                        && m.pipeline()
+                            .and_then(|p| p.state().ok())
+                            .is_some_and(|s| matches!(s, gst_adapter::LifecycleState::Error(_)))
+                };
+                if !errored {
+                    continue;
+                }
+                eprintln!("[watchdog] 物理管线错误 → device_lost + 降级测试卡");
+                {
+                    let mut guard = auth_cb
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Err(e) = guard.device_lost() {
+                        eprintln!("[watchdog] device_lost 状态推进备注: {e}");
+                    }
+                }
+                let Ok(mut m) = mgr.lock() else {
+                    continue;
+                };
+                match m.switch_to(SourceKind::Synthetic) {
+                    Ok(r) => eprintln!(
+                        "[watchdog] 降级完成 gen={} latency={}ms detail={}",
+                        r.generation, r.latency_ms, r.detail
+                    ),
+                    Err(SourceError(e)) => eprintln!("[watchdog] 降级失败: {e}"),
+                }
+            }
+        });
+    }
+
+    let cpu_start = ffi::current_process_cpu_times().map_err(|e| format!("cpu_times: {e}"))?;
+
+    // 运行主循环：配额 / stdin 命令 / 退出标记 统一轮询（5ms；auth 与 manager
+    // 锁永不同时持有）。
+    let quota_limit = Duration::from_secs(2 * args.frames / u64::from(args.fps.max(1)) + 10);
+    let quota_deadline = tokio::time::Instant::now() + quota_limit;
+    let mut auth_final_note = String::new();
+    loop {
+        // stdin 命令排空（auth 推进与 manager 切换分离——零锁嵌套）。
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            // ── auth 段（先取 auth 锁，用完即放）──
+            let auth_action: Result<Option<PendingTarget>, String> = {
+                let mut guard = auth.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                match cmd {
+                    StdinCmd::Quit => Ok(None),
+                    StdinCmd::SwitchSynthetic => {
+                        let _ = guard.deactivate(); // Active → Authorized（未激活则忽略）
+                        Ok(Some(PendingTarget::Synthetic))
+                    }
+                    StdinCmd::SwitchPhysical => {
+                        ensure_physical_allowed(&mut guard).map(|_| Some(PendingTarget::Physical))
+                    }
+                    StdinCmd::AuthGrant => match guard.grant() {
+                        Ok(_) => {
+                            auth_final_note = "granted".to_string();
+                            eprintln!("[auth] granted ({:?})", guard.state());
+                            // 按授权策略恢复：启动意图为物理源且当前在测试卡时，
+                            // 授权后自动恢复采集（任务书 §3.5）。
+                            if matches!(args.source, SourceArg::Physical) {
+                                ensure_physical_allowed(&mut guard)
+                                    .map(|_| Some(PendingTarget::Physical))
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        Err(e) => Err(format!("[auth] grant 非法: {e}")),
+                    },
+                    StdinCmd::AuthRevoke => match guard.revoke() {
+                        Ok(_) => {
+                            auth_final_note = "revoked".to_string();
+                            eprintln!("[auth] revoked ({:?})——立即停物理采集", guard.state());
+                            Ok(Some(PendingTarget::Synthetic))
+                        }
+                        Err(e) => Err(format!("[auth] revoke 非法: {e}")),
+                    },
+                }
+            };
+            // ── manager 段（auth 锁已释放）──
+            match auth_action {
+                Err(e) => eprintln!("{e}"),
+                Ok(None) => {}
+                Ok(Some(target)) => {
+                    let mut m = manager
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let kind = match target {
+                        PendingTarget::Synthetic => SourceKind::Synthetic,
+                        PendingTarget::Physical => match &args.device {
+                            Some(d) => SourceKind::Physical {
+                                device_path: d.clone(),
+                            },
+                            None => {
+                                eprintln!("[switch] 无 --device，无法切换物理源");
+                                continue;
+                            }
+                        },
+                    };
+                    match m.switch_to(kind) {
+                        Ok(r) => eprintln!(
+                            "[switch] → {:?} gen={} latency={}ms degraded={}",
+                            m.kind(),
+                            r.generation,
+                            r.latency_ms,
+                            r.degraded
+                        ),
+                        Err(SourceError(e)) => eprintln!("[switch] 失败: {e}"),
+                    }
+                }
+            }
+        }
+
+        if quit.load(Ordering::Relaxed) {
+            break;
+        }
+        let done = acc.lock().map(|a| a.pushed >= args.frames).unwrap_or(false);
+        if args.frames > 0 && (done || tokio::time::Instant::now() >= quota_deadline) {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let cpu_start = ffi::current_process_cpu_times().map_err(|e| format!("cpu_times: {e}"))?;
-    pipeline
-        .start()
-        .map_err(|e| format!("pipeline start: {e}"))?;
-
-    if args.frames > 0 {
-        // 定量模式：推满 --frames 帧后优雅收尾（等待上限留足 2× 名义时长 + 10s）
-        let limit = Duration::from_secs(2 * args.frames / u64::from(args.fps.max(1)) + 10);
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            let done = acc.lock().map(|a| a.pushed >= args.frames).unwrap_or(false);
-            if done || tokio::time::Instant::now() >= deadline {
-                break;
+    // 先取快照与账本（stop_current 会释放管线句柄——快照必须在其之前）。
+    let (pushed, push_errors, evicted, gst_frames, qpc_push_p50, qpc_push_p95) = {
+        let snap = {
+            let mgr = manager
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mgr.pipeline().map(|p| p.snapshot())
+        };
+        let gst_frames = snap.as_ref().map(|s| s.frames_received).unwrap_or(0);
+        let acc = acc.lock();
+        match acc {
+            Ok(a) => {
+                // 相邻推帧 QPC 间隔（ms 分位）——生产节拍稳定性
+                let mut gaps: Vec<u64> = a
+                    .samples
+                    .windows(2)
+                    .map(|p| p[1].0.saturating_sub(p[0].0))
+                    .collect();
+                gaps.sort_unstable();
+                let p = |q: f64| -> f64 {
+                    if gaps.is_empty() {
+                        0.0
+                    } else {
+                        gaps[((gaps.len() as f64) * q).clamp(0.0, (gaps.len() - 1) as f64) as usize]
+                            as f64
+                            / 1_000_000.0
+                    }
+                };
+                (
+                    a.pushed,
+                    a.push_errors,
+                    a.evicted,
+                    gst_frames,
+                    p(0.50),
+                    p(0.95),
+                )
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            Err(_) => (0, 0, 0, gst_frames, 0.0, 0.0),
         }
-    } else {
-        // 无限模式：Ctrl-C 优雅收尾（taskkill //F = 硬杀，无 JSON——故障注入预期）
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    };
+    let sm_stats = manager
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .stats();
+    let SourceManagerStats {
+        switches,
+        fallbacks,
+        last_switch_latency_ms,
+    } = sm_stats;
 
-    pipeline.stop().map_err(|e| format!("pipeline stop: {e}"))?;
+    manager
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .stop_current();
     // 排空队列再 SHUTDOWN（有界 2s）
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while handle.metrics().active_sessions != 0 && tokio::time::Instant::now() < drain_deadline {
@@ -259,52 +592,27 @@ async fn serve(args: Args) -> Result<String, String> {
     } else {
         0.0
     };
-    let (pushed, push_errors, evicted, gst_frames, qpc_push_p50, qpc_push_p95) = {
-        let snap = pipeline.snapshot();
-        let acc = acc.lock();
-        match acc {
-            Ok(a) => {
-                // 相邻推帧 QPC 间隔（ms 分位）——生产节拍稳定性
-                let mut gaps: Vec<u64> = a
-                    .samples
-                    .windows(2)
-                    .map(|p| p[1].0.saturating_sub(p[0].0))
-                    .collect();
-                gaps.sort_unstable();
-                let p = |q: f64| -> f64 {
-                    if gaps.is_empty() {
-                        0.0
-                    } else {
-                        gaps[((gaps.len() as f64) * q).clamp(0.0, (gaps.len() - 1) as f64) as usize]
-                            as f64
-                            / 1_000_000.0
-                    }
-                };
-                (
-                    a.pushed,
-                    a.push_errors,
-                    a.evicted,
-                    snap.frames_received,
-                    p(0.50),
-                    p(0.95),
-                )
-            }
-            Err(_) => (0, 0, 0, snap.frames_received, 0.0, 0.0),
-        }
-    };
     Ok(format!(
-        "{{\"delivered_total\":{},\"dropped_total\":{},\"sessions_total\":{},\"rejected_total\":{},\"active_sessions\":{},\"generation\":{},\"frame_writes\":{},\"frame_write_ms_mean\":{:.4},\"frame_write_ms_max\":{:.4},\"gst_frames_received\":{gst_frames},\"pushed_total\":{pushed},\"push_errors\":{push_errors},\"producer_evicted\":{evicted},\"qpc_gap_ms_p50\":{qpc_push_p50:.3},\"qpc_gap_ms_p95\":{qpc_push_p95:.3},\"cpu_user_ms\":{cpu_user_ms:.1},\"cpu_kernel_ms\":{cpu_kernel_ms:.1},\"peak_working_set_mb\":{:.1},\"peak_private_mb\":{:.1}}}",
+        "{{\"delivered_total\":{},\"dropped_total\":{},\"sessions_total\":{},\"rejected_total\":{},\"active_sessions\":{},\"generation\":{},\"frame_writes\":{},\"frame_write_ms_mean\":{:.4},\"frame_write_ms_max\":{:.4},\"gst_frames_received\":{gst_frames},\"pushed_total\":{pushed},\"push_errors\":{push_errors},\"producer_evicted\":{evicted},\"qpc_gap_ms_p50\":{qpc_push_p50:.3},\"qpc_gap_ms_p95\":{qpc_push_p95:.3},\"cpu_user_ms\":{cpu_user_ms:.1},\"cpu_kernel_ms\":{cpu_kernel_ms:.1},\"peak_working_set_mb\":{:.1},\"peak_private_mb\":{:.1},\"switches\":{switches},\"fallbacks\":{fallbacks},\"last_switch_ms\":{last_switch_latency_ms},\"gen_final\":{},\"auth_final\":\"{}{}\"}}",
         m.delivered_total,
         m.dropped_total,
         m.sessions_total,
         m.rejected_total,
         m.active_sessions,
-        args.generation,
+        gen_shared.load(Ordering::Relaxed),
         m.frame_writes,
         frame_write_ms_mean,
         m.frame_write_ns_max as f64 / 1_000_000.0,
         mb(mem.peak_working_set),
         mb(mem.peak_private_bytes),
+        gen_shared.load(Ordering::Relaxed),
+        auth_final_note,
+        {
+            let guard = auth
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            format!("{:?}", guard.state()).replace('"', "")
+        },
     ))
 }
 

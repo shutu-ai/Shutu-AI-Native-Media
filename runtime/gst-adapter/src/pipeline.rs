@@ -83,8 +83,9 @@ pub struct SinkFrame<'a> {
 /// 有界入队，禁止阻塞原语，基线 §3.4）。`None` = M1-T2 纯指标行为。
 pub type FrameSink = Arc<dyn Fn(&SinkFrame<'_>) + Send + Sync>;
 
-/// 视频测试管线句柄（Clone 不共享；同一实例的控制 API 可跨线程调用）。
-pub struct TestVideoPipeline {
+/// 视频管线句柄（M1-T7 起 source 不限合成——Synthetic/Physical 共用同一
+/// builder / appsink / FrameSink 语义；Clone 不共享，控制 API 可跨线程调用）。
+pub struct VideoPipeline {
     pipeline: gstreamer::Pipeline,
     queue: Element,
     metrics: Arc<PipelineMetrics>,
@@ -92,7 +93,10 @@ pub struct TestVideoPipeline {
     config: PipelineConfig,
 }
 
-impl TestVideoPipeline {
+/// 兼容别名（M1-T2 历史名称；M1-T7 起 source 不限合成）。
+pub type TestVideoPipeline = VideoPipeline;
+
+impl VideoPipeline {
     /// 构建管线（CREATED 态；未启动）。纯指标路径（M1-T2 行为，无帧汇）。
     ///
     /// # Errors
@@ -105,7 +109,7 @@ impl TestVideoPipeline {
     /// 保持不变），后调用 `frame_sink`；sink 内仅允许有界快速入队。
     ///
     /// # Errors
-    /// 同 [`TestVideoPipeline::build`]。
+    /// 同 [`VideoPipeline::build`]。
     pub fn build_with_frame_sink(
         config: PipelineConfig,
         frame_sink: Option<FrameSink>,
@@ -113,9 +117,26 @@ impl TestVideoPipeline {
         let _ = crate::init()?;
         let caps = caps_for(&config.policy)?;
 
-        let src = plain_element("videotestsrc")?;
-        src.set_property("is-live", true);
-        src.set_property_from_str("pattern", config.pattern.as_str());
+        // 源元素按 SourceSpec 分派（M1-T7）：两个源共用同一 convert → capsfilter
+        // → queue → appsink 下游与 FrameSink 语义（任务书 §3.4「不复制独立链路」）。
+        let src = match &config.source {
+            crate::config::SourceSpec::Synthetic => {
+                let src = plain_element("videotestsrc")?;
+                src.set_property("is-live", true);
+                src.set_property_from_str("pattern", config.pattern.as_str());
+                src
+            }
+            crate::config::SourceSpec::Physical { device_path } => {
+                let src = plain_element("mfvideosrc").map_err(|e| {
+                    AdapterError(format!("mfvideosrc 缺失（mediafoundation 插件）: {e}"))
+                })?;
+                // device-path 仅 NULL/READY 可写——构建期（CREATED）设置合法。
+                // 注意：mfvideosrc 无 is-live 属性（MF 采集源天然 live），且
+                // glib set_property 对未知属性 panic——不得照搬合成源分支。
+                src.set_property("device-path", device_path.as_str());
+                src
+            }
+        };
         let convert = plain_element("videoconvert")?;
         let capsfilter = plain_element("capsfilter")?;
         capsfilter.set_property("caps", caps.clone());
@@ -490,14 +511,14 @@ fn on_new_sample(
 
 #[cfg(test)]
 mod tests {
-    use super::{LifecycleState, SinkFrame, TestVideoPipeline};
+    use super::{LifecycleState, SinkFrame, VideoPipeline};
     use crate::config::PipelineConfig;
     use std::sync::{Arc, Mutex};
 
     /// 构建即 CREATED；未启动无帧。
     #[test]
     fn build_enters_created_state() {
-        let p = TestVideoPipeline::build(PipelineConfig::default_720p30())
+        let p = VideoPipeline::build(PipelineConfig::default_720p30())
             .unwrap_or_else(|e| panic!("build failed: {e}"));
         assert_eq!(
             p.state().unwrap_or_else(|e| panic!("state: {e}")),
@@ -513,7 +534,7 @@ mod tests {
     /// 重复 stop 幂等（未启动过也安全）。
     #[test]
     fn stop_is_idempotent_before_start() {
-        let p = TestVideoPipeline::build(PipelineConfig::default_720p30())
+        let p = VideoPipeline::build(PipelineConfig::default_720p30())
             .unwrap_or_else(|e| panic!("build failed: {e}"));
         p.stop().unwrap_or_else(|e| panic!("stop1: {e}"));
         p.stop().unwrap_or_else(|e| panic!("stop2: {e}"));
@@ -535,9 +556,8 @@ mod tests {
                 .unwrap_or_else(|e| panic!("sink lock: {e}"))
                 .push((f.width, f.height, f.map_size, f.strides[0], f.pts_ns));
         });
-        let p =
-            TestVideoPipeline::build_with_frame_sink(PipelineConfig::default_720p30(), Some(sink))
-                .unwrap_or_else(|e| panic!("build failed: {e}"));
+        let p = VideoPipeline::build_with_frame_sink(PipelineConfig::default_720p30(), Some(sink))
+            .unwrap_or_else(|e| panic!("build failed: {e}"));
         p.start().unwrap_or_else(|e| panic!("start: {e}"));
         // 有界等待 ≥5 帧（30fps ⇒ ~170ms 足够；上限 5s 防挂起）
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

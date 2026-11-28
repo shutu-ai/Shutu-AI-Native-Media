@@ -8,16 +8,21 @@
 //!   **这是 CI 级证据，不是 OS 虚拟摄像头验证**（AGENTS §4）。
 //! - 不做跨进程 IPC / 共享内存 Ring / Named Pipe 承载（M1-T3~T5；承载决策见 ADR-012）。
 
+pub mod camera;
 pub mod caps;
 pub mod config;
 pub mod metrics;
 pub mod pipeline;
 
-pub use config::{PipelineConfig, TestPattern};
+pub use camera::{discover_physical_cameras, is_virtual_camera_path, PhysicalCameraInfo};
+pub use config::{PipelineConfig, SourceSpec, TestPattern};
 pub use metrics::{
     FrameInfo, MetricsSnapshot, PipelineMetrics, CLOCK_SOURCE_PTS, CLOCK_SOURCE_RECV,
 };
-pub use pipeline::{EosOutcome, FrameSink, LifecycleState, SinkFrame, TestVideoPipeline};
+pub use pipeline::{EosOutcome, FrameSink, LifecycleState, SinkFrame, VideoPipeline};
+
+/// 兼容别名（M1-T2 历史名称；M1-T7 起 source 不限合成）。
+pub type TestVideoPipeline = pipeline::VideoPipeline;
 
 /// 适配层统一错误类型（消息即诊断；不 panic——clippy unwrap/expect 禁用下全程 `?` 传递）。
 #[derive(Debug, Clone)]

@@ -6,6 +6,7 @@
 //! - 本 crate 只承载类型与纯函数骨架；图调度、帧传输协议（Ring Buffer / 管道）
 //!   属后续任务（M1-T2~T5），此处不实现（R-10 防过度设计）。
 
+pub mod capture_auth;
 pub mod envelope;
 pub mod graph;
 pub mod metrics;
