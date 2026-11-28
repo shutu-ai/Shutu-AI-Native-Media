@@ -369,28 +369,67 @@ async fn serve(args: Args) -> Result<String, String> {
         });
     }
 
-    // 看门狗：物理管线 Error → device_lost + 自动降级回测试卡（任务书 §3.5/§3.7）。
-    // 锁序：检查（manager 短锁）→ auth 推进（auth 短锁）→ 降级切换（manager 短锁）。
+    // 看门狗 v2（真机 2026-11-28 发现驱动）：OS 权限撤销（隐私开关）表现为
+    // **静默停帧**——设备从枚举消失、帧停止前进而管线仍显示 PLAYING、无 bus
+    // Error 事件；仅盯 Error 状态抓不到。v2 = Error 状态 + 停帧双检测：
+    // frames_received 连续 6 轮（500ms 轮询 ≈ 3s）不前进即判停帧 → device_lost
+    // + 降级测试卡。锁序：检查（manager 短锁）→ auth 推进（auth 短锁）→ 降级。
     {
         let mgr = Arc::clone(&manager);
         let auth_cb = Arc::clone(&auth);
         let quit_cb = Arc::clone(&quit);
         tokio::spawn(async move {
+            let mut last_frames: Option<u64> = None;
+            let mut stall_polls = 0u32;
             while !quit_cb.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let errored = {
+                let (physical_errored, physical_playing, frames_now) = {
                     let Ok(m) = mgr.lock() else {
                         continue;
                     };
-                    matches!(m.kind(), SourceKind::Physical { .. })
-                        && m.pipeline()
-                            .and_then(|p| p.state().ok())
-                            .is_some_and(|s| matches!(s, gst_adapter::LifecycleState::Error(_)))
+                    if !matches!(m.kind(), SourceKind::Physical { .. }) {
+                        (false, false, 0u64)
+                    } else {
+                        let st = m.pipeline().and_then(|p| p.state().ok());
+                        let fr = m
+                            .pipeline()
+                            .map(|p| p.snapshot().frames_received)
+                            .unwrap_or(0);
+                        (
+                            st.as_ref()
+                                .is_some_and(|s| matches!(s, gst_adapter::LifecycleState::Error(_))),
+                            st.as_ref()
+                                .is_some_and(|s| matches!(s, gst_adapter::LifecycleState::Playing)),
+                            fr,
+                        )
+                    }
                 };
-                if !errored {
+                if !physical_playing && !physical_errored {
+                    // 非物理源或物理源未在 PLAYING（切走/构建中）——停帧计数复位。
+                    last_frames = None;
+                    stall_polls = 0;
                     continue;
                 }
-                eprintln!("[watchdog] 物理管线错误 → device_lost + 降级测试卡");
+                // 物理源 PLAYING：停帧检测（OS 撤销权限 = 静默停帧）。
+                let advanced = last_frames.is_none_or(|lf| frames_now > lf);
+                last_frames = Some(frames_now);
+                if advanced {
+                    stall_polls = 0;
+                    continue;
+                }
+                stall_polls += 1;
+                let stalled = stall_polls >= 6; // ≈3 s 无新帧
+                if !stalled && !physical_errored {
+                    continue;
+                }
+                let reason = if physical_errored {
+                    "物理管线 Error"
+                } else {
+                    "物理源停帧（≈3s 无新帧；典型=OS 撤销摄像头权限/设备移除）"
+                };
+                eprintln!("[watchdog] {reason} → device_lost + 降级测试卡");
+                stall_polls = 0;
+                last_frames = None;
                 {
                     let mut guard = auth_cb
                         .lock()
@@ -404,8 +443,8 @@ async fn serve(args: Args) -> Result<String, String> {
                 };
                 match m.switch_to(SourceKind::Synthetic) {
                     Ok(r) => eprintln!(
-                        "[watchdog] 降级完成 gen={} latency={}ms detail={}",
-                        r.generation, r.latency_ms, r.detail
+                        "[watchdog] 降级完成 gen={} latency={}ms detail={reason}",
+                        r.generation, r.latency_ms
                     ),
                     Err(SourceError(e)) => eprintln!("[watchdog] 降级失败: {e}"),
                 }
