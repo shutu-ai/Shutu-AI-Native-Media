@@ -99,7 +99,7 @@
 | T16 | `ipc/pipe_client.cpp` | 服务循环用 `WaitForPipeData(pipe, &stop_flag_, 10ms)` 取代无条件睡眠 | 交接时延 p50 58ms / p95 142ms 的根因；单元测试 7.78s → 8µs |
 | T17 | `runtime/device-bridge`（Rust 侧） | `spawn_server` 给自身进程 DACL 追加仅 `PROCESS_QUERY_LIMITED_INFORMATION` 的 ACE（ADR-014 D4） | 让本 DLL 的服务端映像核验（S3-1）在默认部署下可生效 |
 
-**已知残余（见 `docs/TECH_DEBT.md`）**：P2-2 交接时延——已修复（T15/T16，commit 78e0e45），真机端到端复测待部署新 DLL；P2-3 RequestSample 无节流拉取（未修）；P2-5 回调预算残余（互斥锁上界非硬保证；305,347 次回调中 2 次边际超出，未修）。
+**已知残余（见 `docs/TECH_DEBT.md`）**：P2-2 交接时延——已修复（T15/T16，commit 78e0e45）并完成真机复测（2026-11-25/26：30fps 匀速到达、156.25ms 批次消失，P2-2 CLOSED）；P2-3 RequestSample 无节流拉取（未修）；P2-5 回调预算残余（互斥锁上界非硬保证；305,347 次回调中 2 次边际超出，未修）。
 
 ## 5. 构建/复现
 

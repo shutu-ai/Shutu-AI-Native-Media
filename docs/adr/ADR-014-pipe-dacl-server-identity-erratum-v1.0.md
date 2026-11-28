@@ -1,6 +1,6 @@
 # ADR-014 · 管道 DACL 配方勘误与服务端自授权（ADR-012 S2 修订；U1 判定）
 
-> **状态**：Accepted（2026-11-24，用户确认；依据 M1-T6 run `G1-20261116-155907-4428` 的真机取证）
+> **状态**：Accepted（2026-11-24，用户确认；依据 M1-T6 run `G1-20261116-155907-4428` 的真机取证）；**v1.1 补充（2026-11-28）：§2.2 U3 与 §3 D4「未验证部分」的后续真机验证已取得，见 §7（D1–D4 决策内容不变）**
 > **影响范围**：ADR-012 §2.2（U1 判定）与 §3 D3（S1/S2 的 DACL 配方表述）；`runtime/device-bridge/src/server.rs`（启动同步自检，已实现并测试）；生产者的 `--sddl` 部署配方；`docs/TECH_DEBT.md`（P1-1 / P1-4 / P2-4）；架构基线 v1.0 **文件零改动**
 > **修订性质**：对既有 ADR 配方的修订；**不降低任何安全门槛**（新增启动自检，并给出比 ADR-012 当时更紧的 DACL 主体）
 > **取代**：无
@@ -74,3 +74,12 @@ M1-T6 的故障注入（goal §5.4「模拟 Pipe 断线……服务启动延迟�
 - **正面**：部署配方首次可部署；长寿命生产者可在会话结束后继续接受连接（故障恢复不再依赖重启生产者）；最小授权收紧到单一服务 SID；配置错误启动即暴露。
 - **代价**：部署多一个必须正确配置的要素（服务端身份 SID）；per-service SID 变体只在 SERVICE_SID_TYPE = UNRESTRICTED 的环境验证过。
 - **新增约束**：任何改变管道创建方式或 DACL 的改动都必须保持 `startup_fails_fast_when_dacl_lacks_server_create_instance` 等 4 项测试通过，并在真机重跑 `staging/launch-producer-multisession.ps1 -DaclVariant legacy` 的负向对照。
+
+## 7. 后续验证记录（v1.1 补充，2026-11-28，M1-T6-R2 T1 补录）
+
+本节补录 §2.2 U3 与 §3 D4「未验证部分」的后续验证结果；**D1–D4 决策内容不变**（按 ADR 生命周期以追加节记录，不回写原决策文本）。
+
+| 项 | 补录时的状态 | 现状与证据 |
+|---|---|---|
+| §2.2 U3「服务端映像名核验（S3-1）在部署拓扑下生效」 | 当时记录为**不成立**（11-24 的 10 次连接全部 fail-open，`OpenProcess` err=5）→ 转 P2-4 | **已验证生效（2026-11-25/26）**。根因已定位并按 D4 修复：生产者进程 DACL 取决于启动方式（本 ADR §3 D4 事实 V8）；D4 自授权部署后，核验在 Frame Server 内实际生效——`open: OK verified`：2026-11-25 14:55 svchost 15912 会话 `pid=36924`（delivered=844、denied=0）；2026-11-26 16:28 svchost 38320 会话 `pid=20744`（denied=0、corrupt=0、invalid=0）。证据：run `G1-20261116-155907-4428` `logs/trace-final-p224-shutu_vcam_trace.log`、`logs/trace-final-05c5f040-shutu_vcam_trace.log`。TECH_DEBT P2-4 → CLOSED（2026-11-25） |
+| §3 D4「未验证部分」（核验由 fail-open 转 verified 的真机证据） | 截至接受时（2026-11-24）尚未取得 | **已取得**（同上；生产者侧进程 DACL 自授权已先行真机验证：`logs/p24-fix-verify-producer-dacl.txt`，commit 8c9f345） |
