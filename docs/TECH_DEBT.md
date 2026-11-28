@@ -83,7 +83,7 @@
 | 责任任务 | **M1-T6-R2（2026-11-28 用户指令：阻塞 G1 的验收与修复责任归属本轮整改）**；成因定位与处置仍关联 M2；M1-T7（共享模式打开物理摄像头）相关 |
 | 验收标准 | ①定位两条并发通道的成因（已实测确立的规律：W = WinRT 捕获引擎客户端、S = MF Source Reader / DirectShow 客户端；同通道互斥、跨通道共存；成因未定位）；②Windows Camera + Chrome（或 OBS）同设备并发，双方 frameCount 同时单调；③关闭一方不影响另一方；④设备移除时 Chrome track ENDED 语义可核查 |
 | 关闭证据 | run（G1）：配对矩阵全绿的日志 + 截图 + Frame Server 无错误记录 |
-| 状态 | **OPEN（2026-11-24 登记）**——已确立（长寿命持有者矩阵，12 格全部吻合）：Chrome ↔ WinRT MediaCapture **双向并发**（双方均出真帧，关闭一方不影响另一方）；WinRT ↔ WinRT `E_ACCESSDENIED`；Chrome ↔ Chrome / DirectShow 各组合被拒。**晚间复测（全新启动的真实相机应用）**：相机应用先占 → Chrome `Device in use`、ffmpeg 0 帧，而 WinRT MediaCapture 可并发；Chrome 先占 → 相机应用打不开 / 切不到虚拟摄像头，Chrome 不受影响。⇒ 真实相机应用与 Chrome **双向互斥**，二者同属一条通道（规律 12+5 格全部吻合）。**未确立**：让 goal 指定配对并发的方法（冲突在 Shutu 之上）；两条通道的成因。设备移除时的 ENDED 语义已核查（Chrome `ended`，2/2 轮）；**2026-11-28 M1-T6-R2**：阻塞 G1 的验收责任归属本轮，T2 以 OBS 为第二应用实测并发（OBS 属 W 通道还是 S 通道待实测——WinRT 类客户端已证实可与 S 通道并发） |
+| 状态 | **OPEN（2026-11-24 登记）**——已确立（长寿命持有者矩阵，12 格全部吻合）：Chrome ↔ WinRT MediaCapture **双向并发**（双方均出真帧，关闭一方不影响另一方）；WinRT ↔ WinRT `E_ACCESSDENIED`；Chrome ↔ Chrome / DirectShow 各组合被拒。**晚间复测（全新启动的真实相机应用）**：相机应用先占 → Chrome `Device in use`、ffmpeg 0 帧，而 WinRT MediaCapture 可并发；Chrome 先占 → 相机应用打不开 / 切不到虚拟摄像头，Chrome 不受影响。⇒ 真实相机应用与 Chrome **双向互斥**，二者同属一条通道（规律 12+5 格全部吻合）。**未确立**：让 goal 指定配对并发的方法（冲突在 Shutu 之上）；两条通道的成因。设备移除时的 ENDED 语义已核查（Chrome `ended`，2/2 轮）；**2026-11-28 M1-T6-R2**：阻塞 G1 的验收责任归属本轮，T2 以 OBS 为第二应用实测并发（OBS 属 W 通道还是 S 通道待实测——WinRT 类客户端已证实可与 S 通道并发）；**T2/T4 结果（run `G1-20261128-112614-5762`）**：OBS 与 Chrome 同类——相机先→OBS 后：OBS 收 5549 帧 30fps **纯黑流**（trace 证实第二源实例从未到达 Shutu DLL：今日仅 1 次 StartInternal/0 个第二管道会话 ⇒ Frame Server 的 DShow 兼容桥对被拒后到者发 OS 层黑帧而非错误）；OBS 先→相机无法切换；真双应用并发两顺序 5 次尝试全失败（单消费与持流连续性全 PASS）。失败域=Frame Server 附着层/OS 共享仲裁。处置三案见 **ADR-015 Proposed**（待用户选择 A/B/C） |
 
 ### P2-2 · 端到端交接时延偏高（DLL 管道客户端轮询读循环）
 
@@ -161,7 +161,7 @@
 | P1-3 | P1 | M1-T4 / M1-T5 | **CLOSED**（2026-11-14 复评：ADR-013 选项乙 TH-08R/E 复测全过，确认 ADR-012 D2；消费侧 2026-11-16 达成） | 2026-11-13 |
 | P2-1 | P2 | 生产化加固（建议 M5） | OPEN（2026-11-16 登记） | 2026-11-16 |
 | P1-4 | P1 | M1-T6 / ADR-014（Accepted 2026-11-24） | **CLOSED**（2026-11-24；run G1-20261116-155907-4428） | 2026-11-24 |
-| P1-5 | P1 | **M1-T6-R2**（G1 阻塞验收与修复；成因定位关联 M2） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD；两条并发通道已定位；真实相机应用 + Chrome 双向互斥已用全新应用复现；2026-11-28 责任归属 M1-T6-R2） | 2026-11-24 |
+| P1-5 | P1 | **M1-T6-R2**（G1 阻塞验收与修复；成因定位关联 M2） | OPEN（2026-11-24 登记；KI-G0-2 = HOLD；两条并发通道已定位；真实相机应用 + Chrome 双向互斥已用全新应用复现；2026-11-28 责任归属 M1-T6-R2；同日 OBS 复现同类失败 + trace 定位 Frame Server 附着层/OS 桥黑帧回退——ADR-015 Proposed 三案待用户选择） | 2026-11-24 |
 | P2-2 | P2 | M1-T6（已修复+真机复测）/ M1-T8（NFR-03 全量） | **CLOSED**（2026-11-25；批次消失真机证实） | 2026-11-24 |
 | P2-3 | P2 | M2（需 ADR：OS Adapter 交互方式） | OPEN（2026-11-24 登记） | 2026-11-24 |
 | P2-4 | P2 | M1-T6 / ADR-014 D4（Accepted） | **CLOSED**（2026-11-25；run G1-20261116-155907-4428 trace-final-p224） | 2026-11-24 |

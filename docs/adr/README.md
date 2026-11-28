@@ -41,3 +41,4 @@ Superseded（被后续 ADR 取代时，在头部标注 "Superseded by ADR-0xx"�
 | ADR-012 | 跨会话 IPC 通道与媒体帧承载策略（R-02 正式化，CONDITIONAL_GO） | Accepted（2026-11-13） | [ADR-012-cross-session-ipc-and-frame-carrier-v1.0.md](ADR-012-cross-session-ipc-and-frame-carrier-v1.0.md) |
 | ADR-013 | P1-3 传输侧判定：管道帧承载大帧时延不达标（NO_GO）与后续承载路径 | Accepted（v1.1·选项乙，2026-11-14） | [ADR-013-pipe-frame-carrier-p13-verdict-v1.0.md](ADR-013-pipe-frame-carrier-p13-verdict-v1.0.md) |
 | ADR-014 | 管道 DACL 配方勘误与服务端自授权（ADR-012 S2 修订；U1 判定） | Accepted（2026-11-24 用户确认；D4 同日追加；v1.1 补充 2026-11-28 后续验证 §7） | [ADR-014-pipe-dacl-server-identity-erratum-v1.0.md](ADR-014-pipe-dacl-server-identity-erratum-v1.0.md) |
+| ADR-015 | 同设备多应用并发：失败域定论与后续路径三案决策（A 整改 / B 呈现方式 / C 必要性与交付等级） | **Proposed（2026-11-28，等待用户选择）** | [ADR-015-same-device-concurrency-path-decision-v1.0.md](ADR-015-same-device-concurrency-path-decision-v1.0.md) |
