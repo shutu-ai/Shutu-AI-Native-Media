@@ -21,7 +21,7 @@
 | Gate | 验收原文（§9 摘录） | 汇总任务 | GO 语义 | HOLD/STOP 语义 |
 |---|---|---|---|---|
 | **G0** | camera synthetic works；实际测试程序、Windows Build、安装和卸载步骤可重复；SysVAD 风险已形成书面判断。**若摄像头样例均失败，STOP** | M0-T7 | 解锁全部 M1 任务 | HOLD/STOP ⇒ M1 全部 BLOCKED；STOP 时先排除工具链/环境再写引擎 |
-| **G1** | Windows Camera 与第二款应用持续使用 30 分钟；AI 为 0 依赖；Runtime 杀进程后设备不崩溃并进入安全备用画面；队列有界 | M1-T8 | 解锁全部 M2 任务 | ⇒ M2 全部 BLOCKED |
+| **G1** | Windows Camera 与第二款应用持续使用 30 分钟；AI 为 0 依赖；Runtime 杀进程后设备不崩溃并进入安全备用画面；队列有界。**（2026-11-28 修订提案待批准：ADR-015 选项 C——修订验收九条见 `ARCHITECTURE_BASELINE-v1.1-REVISION-PROPOSAL.md` §4，外部并发转非阻塞兼容性测试；批准前按 v1.0 原文执行）** | M1-T8 | 解锁全部 M2 任务 | ⇒ M2 全部 BLOCKED |
 | **G2** | 音频及视频在同一 Session 可运作；音频桥接清楚标识非自研驱动；同步与恢复指标有证据；SysVAD PoC 给出显式结论（GO/HOLD/STOP/**NOT_RUN**——未授权未执行须显式记录，ADR-011 D1） | M2-T7 | 解锁全部 M3 任务（**GO 不断言 Track B 可生产化**；产品化由 M5-T6/M5-T9 独立门禁把守） | ⇒ M3 全部 BLOCKED；Track B 结论独立记录，不与 Camera 混淆；KNOWN_ISSUES 必含 Track B 状态 |
 | **G3** | AI on/off 以及 Provider A/B 切换后 OS 设备正常；Kill AI Worker 后 G1/G2 的非 AI 基线仍通过 | M3-T9 | 解锁全部 M4 任务 | ⇒ M4 全部 BLOCKED |
 | **G4** | 模型路径从模块组合切换到端到端模型模拟，虚拟摄像头/麦克风接口和既有应用无需改动；A/V 相关事件时间戳可追踪 | M4-T6 | 解锁全部 M5 任务 | ⇒ M5 全部 BLOCKED |
