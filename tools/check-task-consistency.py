@@ -27,7 +27,7 @@ TASKS = DOCS / "tasks"
 EXPECTED_TOTAL = 51
 EXPECTED_PER_MILESTONE = {"M0": 7, "M1": 8, "M2": 7, "M3": 9, "M4": 6, "M5": 9, "M6": 5}
 GATE_TASKS = {"M0-T7": "G0", "M1-T8": "G1", "M2-T7": "G2", "M3-T9": "G3", "M4-T6": "G4", "M5-T8": "G5"}
-BASELINE_SHA256 = "cc30728fec5db42764602fbcdc4c0d78002eed38497d2cb58e767456bcf6cf37"
+BASELINE_SHA256 = "de981092ecfd4c5b9c2a1acc5f5a610712d49d353664c59d94a074ce3ec03276"
 
 MILESTONE_FILES = {f"M{i}": TASKS / f"M{i}_TASKS.md" for i in range(7)}
 
