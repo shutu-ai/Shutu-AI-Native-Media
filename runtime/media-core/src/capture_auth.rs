@@ -81,15 +81,17 @@ impl CaptureAuthMachine {
         }
     }
 
-    /// 撤销：Authorized|Active → Revoked（宿主随即停止采集并清退物理帧）。
+    /// 撤销：Authorized|Active|Unavailable → Revoked（宿主随即停止采集并清退
+    /// 物理帧）。Unavailable 下撤销 = 撤销已有授权（看门狗 device_lost 之后
+    /// 仍可撤销）——撤销后 device_restored 被拒，禁止设备恢复自动重获采集。
     ///
     /// # Errors
-    /// Unauthorized（无授权可撤）或 Unavailable（设备不在，撤销无对象）。
+    /// Unauthorized（无授权可撤）或 Revoked（重复撤销）。
     pub fn revoke(&mut self) -> Result<CaptureAuthState, AuthError> {
         match self.state {
-            CaptureAuthState::Authorized | CaptureAuthState::Active => {
-                Ok(self.set(CaptureAuthState::Revoked))
-            }
+            CaptureAuthState::Authorized
+            | CaptureAuthState::Active
+            | CaptureAuthState::Unavailable => Ok(self.set(CaptureAuthState::Revoked)),
             other => Err(AuthError(format!("revoke 非法于 {other:?}（无有效授权）"))),
         }
     }
@@ -193,7 +195,6 @@ mod tests {
         assert!(m.grant().is_err(), "重复授权非法");
         assert!(m.device_restored().is_err());
         assert_eq!(m.device_lost(), Ok(CaptureAuthState::Unavailable));
-        assert!(m.revoke().is_err(), "Unavailable 无授权可撤");
         assert!(m.device_lost().is_err(), "重复丢失非法");
 
         // Revoked 态的非法项。
@@ -214,6 +215,28 @@ mod tests {
         assert_eq!(m.activate(), Ok(CaptureAuthState::Active));
         assert_eq!(m.revoke(), Ok(CaptureAuthState::Revoked));
         assert!(m.activate().is_err(), "撤销后不得直接激活");
+        assert_eq!(m.grant(), Ok(CaptureAuthState::Authorized));
+        assert_eq!(m.activate(), Ok(CaptureAuthState::Active));
+    }
+
+    /// T1.1-1/2（任务书）：Unavailable（看门狗 device_lost）下撤销有效；
+    /// 撤销后设备恢复**不得**回到 Authorized（禁止自动重获采集权限）——
+    /// 恢复调用被拒，设备可采集态须显式 grant 重建。
+    #[test]
+    fn unavailable_revoke_blocks_auto_restore() {
+        let mut m = CaptureAuthMachine::new();
+        let _ = m.grant();
+        let _ = m.activate();
+        assert_eq!(m.device_lost(), Ok(CaptureAuthState::Unavailable));
+        // Unavailable 下撤销：必须有效（撤销已有授权）。
+        assert_eq!(m.revoke(), Ok(CaptureAuthState::Revoked));
+        // 设备恢复被拒（已撤销——恢复语义不再适用）。
+        assert!(
+            m.device_restored().is_err(),
+            "撤销后 device_restored 必须非法"
+        );
+        assert!(m.activate().is_err(), "撤销后禁止自动重获采集");
+        // 重新授权后才允许恢复采集。
         assert_eq!(m.grant(), Ok(CaptureAuthState::Authorized));
         assert_eq!(m.activate(), Ok(CaptureAuthState::Active));
     }

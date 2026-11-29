@@ -353,6 +353,19 @@ impl FrameQueue {
         })
     }
 
+    /// 清退全部积压帧（M1-T8 T1.1：授权撤销时的显式在途帧清退——不依赖
+    /// 自然过期/逐出）。保留 `last` 单调锚（防旧代重推）；返回清退帧数。
+    pub(crate) fn clear(&self) -> usize {
+        let mut inner = Self::lock(&self.inner);
+        let n = inner.records.len();
+        inner.records.clear();
+        inner.bytes = 0;
+        if n > 0 {
+            self.ready.notify_one();
+        }
+        n
+    }
+
     /// 取走队首帧；空则等待（会话写任务专用）。
     pub(crate) async fn pop(&self) -> Arc<[u8]> {
         loop {
@@ -460,6 +473,28 @@ impl PipeServerHandle {
     /// 请求立即发送 HEALTH。
     pub fn request_health(&self) {
         self.shared.health_requested.notify_one();
+    }
+
+    /// 清退全部会话队列的积压帧（M1-T8 T1.1 授权撤销语义：显式在途帧清退，
+    /// 不依赖自然过期/逐出）。返回 (清退会话数, 清退帧总数)。
+    #[must_use]
+    pub fn purge_queues(&self) -> (usize, usize) {
+        let queues: Vec<Arc<FrameQueue>> = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut frames = 0usize;
+        let mut sessions = 0usize;
+        for q in &queues {
+            let n = q.clear();
+            if n > 0 {
+                sessions += 1;
+                frames += n;
+            }
+        }
+        (sessions, frames)
     }
 
     /// 当前已注册扇出队列的会话数（握手完成并注册后才计入；

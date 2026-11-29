@@ -396,8 +396,9 @@ async fn serve(args: Args) -> Result<String, String> {
                             .map(|p| p.snapshot().frames_received)
                             .unwrap_or(0);
                         (
-                            st.as_ref()
-                                .is_some_and(|s| matches!(s, gst_adapter::LifecycleState::Error(_))),
+                            st.as_ref().is_some_and(|s| {
+                                matches!(s, gst_adapter::LifecycleState::Error(_))
+                            }),
                             st.as_ref()
                                 .is_some_and(|s| matches!(s, gst_adapter::LifecycleState::Playing)),
                             fr,
@@ -466,7 +467,13 @@ async fn serve(args: Args) -> Result<String, String> {
             let auth_action: Result<Option<PendingTarget>, String> = {
                 let mut guard = auth.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 match cmd {
-                    StdinCmd::Quit => Ok(None),
+                    // T1.3（P2-7 真因修复）：Quit 必须置退出标记——此前
+                    // Ok(None) 只跳过 manager 段，退出标记从未置位 → 主循环
+                    // 永不 break → 优雅退出挂起。
+                    StdinCmd::Quit => {
+                        quit.store(true, Ordering::Relaxed);
+                        Ok(None)
+                    }
                     StdinCmd::SwitchSynthetic => {
                         let _ = guard.deactivate(); // Active → Authorized（未激活则忽略）
                         Ok(Some(PendingTarget::Synthetic))
@@ -520,13 +527,31 @@ async fn serve(args: Args) -> Result<String, String> {
                         },
                     };
                     match m.switch_to(kind) {
-                        Ok(r) => eprintln!(
-                            "[switch] → {:?} gen={} latency={}ms degraded={}",
-                            m.kind(),
-                            r.generation,
-                            r.latency_ms,
-                            r.degraded
-                        ),
+                        Ok(r) => {
+                            eprintln!(
+                                "[switch] → {:?} gen={} latency={}ms degraded={}",
+                                m.kind(),
+                                r.generation,
+                                r.latency_ms,
+                                r.degraded
+                            );
+                            if r.degraded {
+                                // T1.1-7 一致性：物理启动失败降级后，授权状态
+                                // 与实际采集对齐（不再标记为采集中）。
+                                let mut guard =
+                                    auth.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if guard.deactivate().is_ok() {
+                                    eprintln!("[auth] 降级后 deactivate（采集状态对齐）");
+                                }
+                            }
+                            // T1.1-5：撤销路径显式清退在途物理帧（不依赖自然过期）。
+                            if matches!(target, PendingTarget::Synthetic) {
+                                let (sessions, frames) = handle.purge_queues();
+                                if frames > 0 {
+                                    eprintln!("[purge] 清退 {sessions} 会话 {frames} 帧在途积压");
+                                }
+                            }
+                        }
                         Err(SourceError(e)) => eprintln!("[switch] 失败: {e}"),
                     }
                 }
@@ -593,31 +618,46 @@ async fn serve(args: Args) -> Result<String, String> {
         last_switch_latency_ms,
     } = sm_stats;
 
+    // ── 优雅退出（P2-7：阶段化耗时定位——任一段超 5s 即挂起点可见）──
+    let exit_began = std::time::Instant::now();
+    let stage = |name: &str, began: std::time::Instant| {
+        eprintln!("[exit] {name} at {}ms", began.elapsed().as_millis() as u64);
+        std::time::Instant::now()
+    };
+    let t0 = std::time::Instant::now();
+    eprintln!("[exit] loop break at 0ms");
     manager
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .stop_current();
+    let t0 = stage("stop_current", t0);
     // 排空队列再 SHUTDOWN（有界 2s）
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while handle.metrics().active_sessions != 0 && tokio::time::Instant::now() < drain_deadline {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    let t0 = stage("drain_sessions", t0);
     handle.shutdown(ctl::ShutdownReason::Normal).await;
+    let t0 = stage("shutdown", t0);
     // accept 循环的最终结果必须显形（真机 2026-11-24：监听死亡曾被 let _ 吞掉）
     let accept_result: Result<(), String> = join
         .await
         .map_err(|e| format!("accept join: {e}"))
         .and_then(|r| r);
+    let t0 = stage("accept_join", t0);
     if let Err(e) = accept_result {
         eprintln!("[device-bridge] accept loop ended: {e}");
     }
     let close_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while handle.metrics().active_sessions != 0 {
         if tokio::time::Instant::now() >= close_deadline {
+            eprintln!("[exit] 会话关闭超 2s（强制收尾）");
             break;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+    stage("session_close", t0);
+    eprintln!("[exit] total {}ms", exit_began.elapsed().as_millis() as u64);
 
     let m = handle.metrics();
     let cpu_end = ffi::current_process_cpu_times().map_err(|e| format!("cpu_times: {e}"))?;

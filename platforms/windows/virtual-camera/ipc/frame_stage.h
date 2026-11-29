@@ -44,24 +44,73 @@ enum class StageCopy : int {
 // M1-T6 perf (goal sec 6): stage split of the callback cost. Wait = mutex
 // acquire; copy = row memcpy span (Ok attempts only); publish = the producer's
 // staged memcpy. All atomics (relaxed): counters only, no ordering semantics.
+// P2-6 (M1-T8 T1.2): *_invalid counters -- elapsed rejected because t1 < t0
+// (QPC reverse order / wrap remnant). Rejection is explicit and counted:
+// never folded into totals, never truncated or silently zeroed.
 struct StagePerf {
     uint64_t wait_ns_total = 0;
     uint64_t wait_ns_max = 0;
     uint64_t wait_count = 0;
+    uint64_t wait_invalid = 0;
     uint64_t copy_ns_total = 0;
     uint64_t copy_ns_max = 0;
     uint64_t copy_count = 0;
+    uint64_t copy_invalid = 0;
     uint64_t publish_ns_total = 0;
     uint64_t publish_ns_max = 0;
     uint64_t publish_count = 0;
+    uint64_t publish_invalid = 0;
 };
+
+#include <intrin.h>
+// P2-6 (M1-T8 T1.2): pure conversion -- the old inline
+// `counter * 1e9 / freq` in u64 overflows after ~1845 s of QPC time at the
+// common 10 MHz frequency (real machine: stage copy_max ≈ u64 max). The full
+// 128-bit product is computed via _umul128/_udiv128 (MSVC x64 intrinsics;
+// no u64 intermediate). freq == 0 is rejected as 0 (division guard). A
+// quotient that does not fit u64 (uptime > ~584 years) saturates --
+// explicitly documented, tested.
+inline uint64_t MulDiv64(uint64_t a, uint64_t b, uint64_t d) noexcept {
+    if (d == 0) {
+        return 0;
+    }
+    unsigned __int64 hi = 0;
+    const unsigned __int64 lo = _umul128(a, b, &hi);
+    if (hi >= d) {
+        return ~0ULL;
+    }
+    unsigned __int64 rem = 0;
+    return _udiv128(hi, lo, d, &rem);
+}
+
+inline uint64_t QpcToNs(uint64_t counter, uint64_t freq) noexcept {
+    return MulDiv64(counter, 1000000000ULL, freq);
+}
+
+// Elapsed with inversion rejection (P2-6): t1 < t0 is invalid and counted in
+// `invalid`, never recorded into the total/max statistics. Self-contained
+// (record logic mirrors FrameStage::RecordNs; no private-member dependency).
+inline void RecordElapsedNs(std::atomic<uint64_t>& total, std::atomic<uint64_t>& maxv,
+                            std::atomic<uint64_t>& count, std::atomic<uint64_t>& invalid,
+                            uint64_t t0, uint64_t t1) {
+    if (t1 < t0) {
+        invalid.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t dt = t1 - t0;
+    total.fetch_add(dt, std::memory_order_relaxed);
+    uint64_t prev = maxv.load(std::memory_order_relaxed);
+    while (dt > prev &&
+           !maxv.compare_exchange_weak(prev, dt, std::memory_order_relaxed)) {
+    }
+    count.fetch_add(1, std::memory_order_relaxed);
+}
 
 inline uint64_t QpcNs() {
     LARGE_INTEGER f{}, c{};
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
-    return static_cast<uint64_t>(c.QuadPart) * 1000000000ULL /
-           static_cast<uint64_t>(f.QuadPart);
+    return QpcToNs(static_cast<uint64_t>(c.QuadPart), static_cast<uint64_t>(f.QuadPart));
 }
 
 class FrameStage {
@@ -89,8 +138,8 @@ public:
         bytes_ = len;
         published_ms_ = now_ms;
         publish_epoch_ += 1;
-        RecordNs(publish_ns_total_, publish_ns_max_, publish_count_,
-                 QpcNs() - t0);
+        RecordElapsedNs(publish_ns_total_, publish_ns_max_, publish_count_,
+                        publish_invalid_, t0, QpcNs());
     }
 
     uint64_t publish_epoch() const {
@@ -103,12 +152,15 @@ public:
         p.wait_ns_total = wait_ns_total_.load(std::memory_order_relaxed);
         p.wait_ns_max = wait_ns_max_.load(std::memory_order_relaxed);
         p.wait_count = wait_count_.load(std::memory_order_relaxed);
+        p.wait_invalid = wait_invalid_.load(std::memory_order_relaxed);
         p.copy_ns_total = copy_ns_total_.load(std::memory_order_relaxed);
         p.copy_ns_max = copy_ns_max_.load(std::memory_order_relaxed);
         p.copy_count = copy_count_.load(std::memory_order_relaxed);
+        p.copy_invalid = copy_invalid_.load(std::memory_order_relaxed);
         p.publish_ns_total = publish_ns_total_.load(std::memory_order_relaxed);
         p.publish_ns_max = publish_ns_max_.load(std::memory_order_relaxed);
         p.publish_count = publish_count_.load(std::memory_order_relaxed);
+        p.publish_invalid = publish_invalid_.load(std::memory_order_relaxed);
         return p;
     }
 
@@ -124,7 +176,8 @@ public:
                             uint64_t now_ms = 0) {
         const uint64_t tw0 = QpcNs();
         std::lock_guard<std::mutex> lock(m_);
-        RecordNs(wait_ns_total_, wait_ns_max_, wait_count_, QpcNs() - tw0);
+        RecordElapsedNs(wait_ns_total_, wait_ns_max_, wait_count_, wait_invalid_,
+                        tw0, QpcNs());
         if (bytes_ == 0) {
             return StageCopy::Empty;
         }
@@ -167,7 +220,8 @@ public:
             const uint8_t* src = pixels_.data() + env_.planes[0].offset;
             CopyRows(dest, pitch_u, src, env_.planes[0].stride, w * 4, h);
         }
-        RecordNs(copy_ns_total_, copy_ns_max_, copy_count_, QpcNs() - tc0);
+        RecordElapsedNs(copy_ns_total_, copy_ns_max_, copy_count_, copy_invalid_,
+                        tc0, QpcNs());
         *is_new = (publish_epoch_ != *last_copied_epoch);
         *last_copied_epoch = publish_epoch_;
         if (env_out != nullptr) {
@@ -207,12 +261,15 @@ private:
     std::atomic<uint64_t> wait_ns_total_{0};
     std::atomic<uint64_t> wait_ns_max_{0};
     std::atomic<uint64_t> wait_count_{0};
+    std::atomic<uint64_t> wait_invalid_{0};
     std::atomic<uint64_t> copy_ns_total_{0};
     std::atomic<uint64_t> copy_ns_max_{0};
     std::atomic<uint64_t> copy_count_{0};
+    std::atomic<uint64_t> copy_invalid_{0};
     std::atomic<uint64_t> publish_ns_total_{0};
     std::atomic<uint64_t> publish_ns_max_{0};
     std::atomic<uint64_t> publish_count_{0};
+    std::atomic<uint64_t> publish_invalid_{0};
 };
 
 }  // namespace shutu_ipc

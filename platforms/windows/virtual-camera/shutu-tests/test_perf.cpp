@@ -602,6 +602,59 @@ void TestPipeWait() {
     CHECK(twentyMs < 120000);
 }
 
+// P2-6 (M1-T8 T1.2): QpcNs used counter * 1e9 / freq in u64 -- at 10 MHz the
+// multiplication overflows after ~1845 s (30.7 min) of QPC time; measurements
+// straddling the wrap produced dt ≈ u64 max (real-machine finding: stage
+// copy_max ≈ u64 max, run G1-20261116-155907-4428). The fix factors the math
+// into a pure function with a u128 intermediate. These tests pin the contract
+// with values that reproduce the old failure (RED before the fix: QpcToNs did
+// not exist and the inline expression wrapped).
+void TestQpcToNs() {
+    // Sanity: 1 s of QPC time at 10 MHz = 1e9 ns.
+    CHECK(shutu_ipc::QpcToNs(10'000'000ULL, 10'000'000ULL) == 1'000'000'000ULL);
+    CHECK(shutu_ipc::QpcToNs(0ULL, 10'000'000ULL) == 0ULL);
+
+    // Just below the old u64 wrap point (counter = 1.8446744e10 at 10 MHz):
+    // old code returned (counter * 1e9) mod 2^64 ≈ garbage; new code exact.
+    {
+        const uint64_t c = 18'446'744'000ULL; // ≈ 1844.6744 s at 10 MHz
+        // ns = counter x (1e9/freq) = counter x 100 = 1.8446744e12 (old code
+        // wrapped at counter > 1.8446744e10 -- this value sits just below).
+        const uint64_t expect_ns = 1'844'674'400'000ULL;
+        CHECK(shutu_ipc::QpcToNs(c, 10'000'000ULL) == expect_ns);
+    }
+    // Far beyond the old wrap point (counter = 1e15 at 10 MHz = ~3.17 years):
+    // old code wrapped catastrophically; u128 path exact (1e15 ns).
+    // counter = 1e15 at 10 MHz (~3.17 years uptime): ns = counter x 100 = 1e17.
+    CHECK(shutu_ipc::QpcToNs(1'000'000'000'000'000ULL, 10'000'000ULL) ==
+          100'000'000'000'000'000ULL);
+
+    // Non-10MHz frequency: 3.3 MHz-ish (QPC freq is platform-dependent).
+    CHECK(shutu_ipc::QpcToNs(33'000'000ULL, 33'000'000ULL) == 1'000'000'000ULL);
+
+    // Degenerate frequency (QueryPerformanceFrequency cannot legally return 0,
+    // but the contract rejects it explicitly instead of dividing by zero).
+    CHECK(shutu_ipc::QpcToNs(123ULL, 0ULL) == 0ULL);
+
+    // Elapsed inversion rejection: t1 < t0 is invalid (counter reverse order /
+    // wrap remnant) and must be REJECTED, never folded into statistics as a
+    // wrapped giant value. RecordElapsedNs counts the rejection observably.
+    {
+        std::atomic<uint64_t> total{0}, maxv{0}, count{0}, invalid{0};
+        shutu_ipc::RecordElapsedNs(total, maxv, count, invalid,
+                                   /*t0=*/100ULL, /*t1=*/50ULL);
+        CHECK(count.load() == 0);
+        CHECK(invalid.load() == 1);
+        CHECK(total.load() == 0 && maxv.load() == 0);
+        shutu_ipc::RecordElapsedNs(total, maxv, count, invalid,
+                                   /*t0=*/100ULL, /*t1=*/150ULL);
+        CHECK(count.load() == 1);
+        CHECK(invalid.load() == 1);
+        CHECK(total.load() == 50);
+        CHECK(maxv.load() == 50);
+    }
+}
+
 void TestPerf() {
     TestPercentileHelpers();
     TestStagePerfSplit();
@@ -613,4 +666,5 @@ void TestPerf() {
     TestCallbackBudget();
     TestPipeWait();
     TestTraceGating();
+    TestQpcToNs();
 }
